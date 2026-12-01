@@ -12,3 +12,16 @@ __pycache__/
 /.idea/claudeCodeEditorTabs.xml
 /.idea/dbnavigator.xml
 /musicanvil/midi/Test_15.json
+/build/MusicAnvil/Analysis-00.toc
+/build/MusicAnvil/base_library.zip
+/build/MusicAnvil/EXE-00.toc
+/dist/MusicAnvil.exe
+/build/MusicAnvil/PKG-00.toc
+/build/MusicAnvil/MusicAnvil.pkg
+/build/MusicAnvil/PYZ-00.pyz
+/build/MusicAnvil/PYZ-00.toc
+/build/MusicAnvil/warn-MusicAnvil.txt
+/build/MusicAnvil/xref-MusicAnvil.html
+
+# Local utility scripts (never builds or tests)
+/.claudetools/
