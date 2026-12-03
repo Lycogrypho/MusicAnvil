@@ -37,10 +37,10 @@ def load_config(path: Optional[str] = None, force_reload: bool = False) -> dict:
     try:
         with open(target, "r", encoding="utf-8") as handle:
             config = json.load(handle)
-    except FileNotFoundError:
-        raise FileNotFoundError(f"Configuration file not found: {target}")
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Configuration file not found: {target}") from exc
     except json.JSONDecodeError as exc:
-        raise ValueError(f"Configuration file '{target}' contains invalid JSON: {exc}")
+        raise ValueError(f"Configuration file '{target}' contains invalid JSON: {exc}") from exc
 
     if path is None:
         _config_cache = config
@@ -214,6 +214,18 @@ CC_PORTAMENTO = 65    # on/off (>= 64 is on)
 CC_REVERB_SEND = 91
 CC_CHORUS_SEND = 93
 
+# The value a General MIDI player starts each of these controllers at (GM2 / RP-023:
+# expression full, reverb send 40, chorus send 0, modulation and portamento off). A section
+# that writes none of a controller an earlier section changed is reset to this at its start,
+# so a dry section after an expressive one sounds as it would on its own (F_0008).
+GM_CONTROLLER_DEFAULTS = {
+    CC_MODULATION: 0,
+    CC_EXPRESSION: 127,
+    CC_PORTAMENTO: 0,
+    CC_REVERB_SEND: 40,
+    CC_CHORUS_SEND: 0,
+}
+
 # Per-role sends, the swell/decay shape of a phrase and the vibrato thresholds.
 expression_settings = _CONFIG.get("expression", {})
 
@@ -287,7 +299,8 @@ def make_rhythm_cell(rng, subs_per_beat: int, beats: int, max_length_sub: Option
 
 
 # Preference order for an unstable ending: the leading tone pulls hardest towards the
-# tonic, then the supertonic, then the subdominant (see ToDo 4.0).
+# tonic, then the supertonic, then the subdominant: an open ending is unstable because of
+# the degree it lands on, not because of its height.
 TENDENCY_PREFERENCE = (11, 2, 5, 9, 6, 1, 10, 8, 3)
 
 
@@ -492,7 +505,8 @@ def _beat_sub_unit(tempo, time_signature, mode):
 
 def generate_random_beat(available_notes: list, tempo: float, time_signature: tuple = (4, 4),
                          beat_duration: float = 4, mode: int = BEAT_MODE_FIXED_16TH,
-                         velocity: int = 100, velocity_jitter: int = 0) -> list:
+                         velocity: int = 100, velocity_jitter: int = 0,
+                         rng: Optional[random.Random] = None) -> list:
     """Generate a random beat as a list of pretty_midi.Note objects.
 
     Notes and rests are placed sequentially (80% note / 20% rest), each lasting an
@@ -510,6 +524,8 @@ def generate_random_beat(available_notes: list, tempo: float, time_signature: tu
     - velocity: Base MIDI velocity for generated notes (1–127, default 100).
     - velocity_jitter: Max ±random offset applied to each note's velocity (default 0).
       Pass a positive value (e.g. 10) for natural dynamic variation.
+    - rng: a ``random.Random`` to draw from, so a beat can be reproduced from a seed like
+      every engine generator; defaults to the global ``random`` module.
 
     Returns a list of pretty_midi.Note objects.
     """
@@ -521,14 +537,15 @@ def generate_random_beat(available_notes: list, tempo: float, time_signature: tu
         raise ValueError(f"beat_duration must be a positive number of seconds, got {beat_duration}.")
 
     base_duration, max_mult = _beat_sub_unit(tempo, time_signature, mode)
+    rng = random if rng is None else rng
 
     total_duration = 0
     beat_notes = []
     while total_duration < beat_duration:
-        duration = random.randint(1, max_mult) * base_duration
-        if random.random() < 0.8:  # 80% chance of a note, 20% chance of a rest
-            note_number = random.choice(available_notes)
-            jitter = random.randint(-velocity_jitter, velocity_jitter) if velocity_jitter > 0 else 0
+        duration = rng.randint(1, max_mult) * base_duration
+        if rng.random() < 0.8:  # 80% chance of a note, 20% chance of a rest
+            note_number = rng.choice(available_notes)
+            jitter = rng.randint(-velocity_jitter, velocity_jitter) if velocity_jitter > 0 else 0
             vel = max(1, min(127, velocity + jitter))
             beat_notes.append(pretty_midi.Note(velocity=vel, pitch=note_number,
                                                start=total_duration, end=total_duration + duration))

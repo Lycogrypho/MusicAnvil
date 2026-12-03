@@ -34,6 +34,8 @@ calls for, and add_drum_fills plays into each phrase boundary.
 # OopCompanion:suppressRename
 
 import bisect
+import dataclasses
+import math
 import random
 import warnings
 from dataclasses import dataclass, field
@@ -311,10 +313,35 @@ def is_power_chord_instrument(name):
     return ma_utils.is_power_chord_program(INSTRUMENT_PROGRAMS.get(name))
 
 
+MIDI_PITCH_MAX = 127
+# Ticks per quarter note of every file render_piece writes (pretty_midi's own default),
+# named so materialise can size its shortest writable note from it.
+MIDI_RESOLUTION = 220
+
+
 def _scale_pitches(scale, tonic, tonic_octave=4):
-    """MIDI pitches of the scale over three octaves, ascending."""
+    """MIDI pitches of the scale over three octaves, ascending.
+
+    Pitches above 127 cannot be written to a MIDI file, so they are dropped rather than
+    folded down (folding would break the ascending order the degree arithmetic relies on);
+    a tonic so high that nothing remains is refused (F_0004).
+    """
     names = ma_utils.generate_scale(scale, tonic, start_octave=tonic_octave)
-    return [pretty_midi.note_name_to_number(name) for name in names]
+    pitches = [pretty_midi.note_name_to_number(name) for name in names]
+    playable = [pitch for pitch in pitches if 0 <= pitch <= MIDI_PITCH_MAX]
+    if not playable:
+        raise ValueError(f"No note of {tonic}{tonic_octave} {scale} lies in the MIDI range "
+                         f"0-{MIDI_PITCH_MAX}; choose a lower tonic octave.")
+    return playable
+
+
+def _fold_into_midi_range(pitch):
+    """Move a pitch by whole octaves until it lies in 0-127, keeping its pitch class."""
+    while pitch > MIDI_PITCH_MAX:
+        pitch -= 12
+    while pitch < 0:
+        pitch += 12
+    return pitch
 
 
 ## Musical-time layer -----------------------------------------------------------------
@@ -471,9 +498,7 @@ class NoteEvent:
         return self.start_sub + self.length_sub
 
     def copy(self, **changes):
-        data = dict(self.__dict__)
-        data.update(changes)
-        return NoteEvent(**data)
+        return dataclasses.replace(self, **changes)
 
 
 @dataclass
@@ -484,9 +509,7 @@ class ControlEvent:
     value: int
 
     def copy(self, **changes):
-        data = dict(self.__dict__)
-        data.update(changes)
-        return ControlEvent(**data)
+        return dataclasses.replace(self, **changes)
 
 
 @dataclass
@@ -500,9 +523,7 @@ class BendEvent:
     pitch: int
 
     def copy(self, **changes):
-        data = dict(self.__dict__)
-        data.update(changes)
-        return BendEvent(**data)
+        return dataclasses.replace(self, **changes)
 
 
 @dataclass
@@ -520,6 +541,10 @@ class RenderedSection:
     roles: dict = field(default_factory=dict)   # instrument name -> ROLE_* it plays
     controls: dict = field(default_factory=dict)  # instrument -> [ControlEvent]
     bends: dict = field(default_factory=dict)     # instrument -> [BendEvent]
+    # instrument -> [NoteEvent] that are notes in the file but not music: keyswitches and
+    # fret noise. Kept apart so no shaping pass or transformer reshapes or transposes them
+    # (a transposed keyswitch selects the wrong articulation — F_0015).
+    technical: dict = field(default_factory=dict)
 
     @property
     def length(self):
@@ -541,14 +566,28 @@ class RenderedSection:
                       for instrument, controls in self.controls.items()},
             bends={instrument: [bend.copy() for bend in bends]
                    for instrument, bends in self.bends.items()},
+            technical={instrument: [event.copy() for event in events]
+                       for instrument, events in self.technical.items()},
         )
 
-    def tracks(self):
-        """Materialise to ``{instrument: [pretty_midi.Note]}``, drums first."""
+    def tracks(self, include_technical=True):
+        """Materialise to ``{instrument: [pretty_midi.Note]}``, drums first.
+
+        ``include_technical=False`` leaves out keyswitches and fret noise, for a caller
+        that transforms the notes and adds those back afterwards (``technical_tracks``).
+        """
         tracks = {DRUM_TRACK: list(self.drums)}
         for instrument, events in self.events.items():
             tracks.setdefault(instrument, []).extend(materialise(events, self.context))
+        if include_technical:
+            for instrument, notes in self.technical_tracks().items():
+                tracks.setdefault(instrument, []).extend(notes)
         return tracks
+
+    def technical_tracks(self):
+        """Materialise only the keyswitch and fret-noise notes."""
+        return {instrument: materialise(events, self.context)
+                for instrument, events in self.technical.items() if events}
 
     def control_changes(self):
         """Materialise to ``{instrument: [pretty_midi.ControlChange]}``.
@@ -595,12 +634,31 @@ class RenderedSection:
             start_sub=max(0, int(start_sub)), pitch=max(-8192, min(8191, int(pitch)))))
 
 
+def _grid(tempo, beat_len, mode):
+    """``(subs_per_beat, max_note_sub)`` of the sub-beat grid for a beat mode — the one
+    place both context builders take it from."""
+    base_sub, max_note_sub = ma_utils.beat_sub_unit(tempo, beat_len, mode)
+    return max(1, round(beat_len / base_sub)), max_note_sub
+
+
+def _strong_weight():
+    """The metric weight from which a position counts as strong (the secondary accent)."""
+    return ma_utils.metric_accents.get("secondary", 0.85)
+
+
+def _palm_mute_gate(settings):
+    """The gate a palm-muted strike is choked to; 0 means palm muting is off.
+
+    Read in one place: the palm-mute pass fell back to 0 and the articulation classifier
+    to 0.34, so without the setting notes were classified as muted that were never muted.
+    """
+    return float(settings.get("palm_mute_gate", 0)) if settings else 0.0
+
+
 def make_render_context(resolved):
     """Build the :class:`RenderContext` of a resolved section."""
     beat_len = beat_seconds(resolved.tempo, resolved.signature[1])
-    base_sub, max_note_sub = ma_utils.beat_sub_unit(resolved.tempo, beat_len,
-                                                    resolved.beat_mode)
-    subs_per_beat = max(1, round(beat_len / base_sub))
+    subs_per_beat, max_note_sub = _grid(resolved.tempo, beat_len, resolved.beat_mode)
     return RenderContext(
         tempo=resolved.tempo,
         signature=tuple(resolved.signature),
@@ -618,8 +676,7 @@ def make_render_context(resolved):
 def _standalone_context(scale_pitches, n_beats, beat_len, tempo, mode):
     """Context for the public generator wrappers, which take loose arguments instead of
     a ResolvedSection: the metre is unknown, so the whole span is treated as one bar."""
-    base_sub, max_note_sub = ma_utils.beat_sub_unit(tempo, beat_len, mode)
-    subs_per_beat = max(1, round(beat_len / base_sub))
+    subs_per_beat, max_note_sub = _grid(tempo, beat_len, mode)
     return RenderContext(
         tempo=tempo,
         signature=(max(1, int(n_beats)), 4),
@@ -685,12 +742,20 @@ def assign_phrases(events, ctx, phrases):
 def materialise(events, ctx, length=None):
     """Convert ``NoteEvent`` objects into ``pretty_midi.Note`` objects, in seconds."""
     limit = ctx.length if length is None else length
+    # A note shorter than one tick is written with its note-off on the note-on's tick, and
+    # pretty_midi orders the off first: the note then hangs until the next note of that
+    # pitch (measured: 3.5 s for a zero bass gate). So a note that sounds at all lasts at
+    # least one tick, and one that does not sound (gate 0, or starting at the section's
+    # end) is not written (F_0007).
+    one_tick = 60.0 / (ctx.tempo * MIDI_RESOLUTION)
     notes = []
     for event in events:
         start = ctx.seconds(event.start_sub)
+        if event.gate <= 0 or start >= limit:
+            continue
         end = min(start + event.length_sub * ctx.sub_unit * event.gate, limit)
         notes.append(pretty_midi.Note(velocity=event.velocity, pitch=event.pitch,
-                                      start=start, end=max(start, end)))
+                                      start=start, end=max(start + one_tick, end)))
     return notes
 
 
@@ -773,7 +838,7 @@ def _bass_events(ctx, rng, gate=0.90):
     """Bass events on ``ctx``'s grid — the generator behind ``generate_bass_line``."""
     first_octave = ctx.scale_pitches[: max(1, len(ctx.scale_pitches) // 3)]
     low_pitches = sorted({max(0, pitch - 24) for pitch in first_octave})
-    strong = ma_utils.metric_accents.get("secondary", 0.85)
+    strong = _strong_weight()
     events = []
     beat = 0
     while beat < ctx.n_beats:
@@ -843,7 +908,9 @@ def _voice_chord_for_beat(beat_pitches, primary, scale_pcs, tonic_pc, extensions
     root, intervals = best
     base = primary + octave_shift * 12  # target reference point for the chord voicing
     root_midi = base - ((base - root) % 12)  # highest root pitch-class <= base
-    return [max(0, root_midi + interval) for interval in intervals]
+    # Fold rather than clamp: clamping turns several chord tones into the same pitch 0 or
+    # 127, folding keeps the chord's pitch classes (F_0004).
+    return [_fold_into_midi_range(root_midi + interval) for interval in intervals]
 
 
 def generate_chord_line(lead_notes, scale_pitches, n_beats, beat_len,
@@ -910,13 +977,10 @@ def derive_support_line(notes, beat_len, beats_per_bar, mode):
     """
     kept = []
     for note in notes:
-        beat = int(round(note.start / beat_len))
-        beat_in_bar = beat % beats_per_bar
-        if mode == "even-beats" and beat % 2 != 0:
-            continue
-        if mode == "bar-head" and beat_in_bar >= max(1, beats_per_bar // 2):
-            continue
-        if mode == "bar-first-beat" and beat_in_bar != 0:
+        # The beat the note starts in, not the nearest one: rounding gave 3.5 to the next
+        # bar's downbeat (F_0011). The epsilon absorbs float error on exact beat starts.
+        beat = math.floor(note.start / beat_len + 1e-9)
+        if not _support_keeps(beat, beats_per_bar, mode):
             continue
         kept.append(pretty_midi.Note(velocity=VELOCITY_SUPPORT, pitch=note.pitch,
                                      start=note.start, end=note.end))
@@ -1070,24 +1134,37 @@ def sustain_chords(chord_events, lead_events, ctx):
 
 def _support_events(events, ctx, mode):
     """Event-level ``derive_support_line``: the same three filters, on the grid."""
+    return [event.copy(velocity=VELOCITY_SUPPORT) for event in _support_kept(events, ctx, mode)]
+
+
+def _support_kept(events, ctx, mode):
+    """The events of a main line that a support in ``mode`` doubles (uncopied)."""
     kept = []
     for event in events:
-        # Nearest beat, matching derive_support_line's attribution of off-beat notes.
-        beat = int(round(event.start_sub / ctx.subs_per_beat))
-        beat_in_bar = beat % ctx.beats_per_bar
-        if mode == "even-beats" and beat % 2 != 0:
-            continue
-        if mode == "bar-head" and beat_in_bar >= max(1, ctx.beats_per_bar // 2):
-            continue
-        if mode == "bar-first-beat" and beat_in_bar != 0:
-            continue
-        kept.append(event.copy(velocity=VELOCITY_SUPPORT))
+        # The beat the event starts in, as derive_support_line attributes it (F_0011).
+        beat = event.start_sub // ctx.subs_per_beat
+        if _support_keeps(beat, ctx.beats_per_bar, mode):
+            kept.append(event)
     return kept
+
+
+def _support_keeps(beat, beats_per_bar, mode):
+    """Whether a support in ``mode`` doubles a note starting in ``beat`` — the one
+    definition of the three filters, shared by the seconds and the grid versions."""
+    beat_in_bar = beat % beats_per_bar
+    if mode == "even-beats":
+        return beat % 2 == 0
+    if mode == "bar-head":
+        return beat_in_bar < max(1, beats_per_bar // 2)
+    if mode == "bar-first-beat":
+        return beat_in_bar == 0
+    return True
 
 
 def _drum_notes(resolved, ctx):
     """The section's drum track, in seconds: one bar of the genre pattern fitted to the
-    signature (ToDo 3.1) and then tiled across the section."""
+    signature (so it neither overruns the bar nor leaves a silent tail) and then tiled
+    across the section."""
     if resolved.rhythm not in ma_utils.drum_lines:
         raise ValueError(f"Rhythm '{resolved.rhythm}' is not defined.")
     drum_line = list(ma_utils.drum_lines[resolved.rhythm])
@@ -1141,8 +1218,6 @@ def _render_section_events(resolved, rng=None):
     bass_role = resolved.roles[ROLE_BASS]
     bass_events = _bass_events(ctx, rng, gate=resolved.bass_gate) if bass_role.main else []
     add(bass_role.main, bass_events, ROLE_BASS)
-    for support in bass_role.supports:
-        add(support, _support_events(bass_events, ctx, "bar-first-beat"), ROLE_BASS)
 
     # c) lead line
     lead_role = resolved.roles[ROLE_LEAD]
@@ -1152,8 +1227,6 @@ def _render_section_events(resolved, rng=None):
                                step_bias=resolved.lead_step_bias,
                                syncopation=resolved.lead_syncopation) if lead_role.main else []
     add(lead_role.main, lead_events, ROLE_LEAD)
-    for support in lead_role.supports:
-        add(support, _support_events(lead_events, ctx, "even-beats"), ROLE_LEAD)
 
     # d) accompaniment chords from the lead line (chosen harmonically, beat by beat,
     #    then re-expressed as grid events)
@@ -1171,12 +1244,9 @@ def _render_section_events(resolved, rng=None):
             events_from_notes(chord_notes, ctx, gate=resolved.chord_gate),
             lead_events, ctx)
     add(accomp_role.main, chord_events, ROLE_ACCOMPANIMENT)
-    for support in accomp_role.supports:
-        add(support, _support_events(chord_events, ctx, "bar-head"), ROLE_ACCOMPANIMENT)
 
     if accomp_role.main in rendered.events:
-        # Harmony accelerates into each cadence before anything else is shaped. Only the
-        # main accompaniment: a support line must stay a subset of the line it shadows.
+        # Harmony accelerates into each cadence before anything else is shaped.
         rendered.events[accomp_role.main] = accelerate_harmony(
             rendered.events[accomp_role.main], ctx, phrases)
     for events in rendered.events.values():
@@ -1185,6 +1255,25 @@ def _render_section_events(resolved, rng=None):
         apply_final_lengthening(events, ctx, phrases, resolved.final_lengthening)
     if resolved.auto_cadence:
         apply_phrase_cadences(rendered, resolved.cadence_beats)
+
+    # e) supports, copied from the *shaped* main lines. Shaping a support on its own made
+    #    its last kept note of a phrase take a cadence the main line never played there, so
+    #    the support stopped being a subset of the line it shadows (found with F_0011).
+    order = [bass_role.main, *bass_role.supports, lead_role.main, *lead_role.supports,
+             accomp_role.main, *accomp_role.supports]
+    for role_name, role, mode in ((ROLE_BASS, bass_role, "bar-first-beat"),
+                                  (ROLE_LEAD, lead_role, "even-beats"),
+                                  (ROLE_ACCOMPANIMENT, accomp_role, "bar-head")):
+        main_events = rendered.events.get(role.main, []) if role.main else []
+        kept = _support_kept(main_events, ctx, mode)
+        for support in role.supports:
+            copies = [event.copy(velocity=VELOCITY_SUPPORT) for event in kept]
+            apply_metric_accents(copies, ctx, resolved.metric_accent, resolved.intensity)
+            for copy, original in zip(copies, kept):     # never louder than the main line
+                copy.velocity = min(copy.velocity, original.velocity)
+            add(support, copies, role_name)
+    rendered.events = {name: rendered.events[name] for name in dict.fromkeys(order)
+                       if name in rendered.events}
     rendered.drums = apply_drum_accents(rendered.drums, ctx, resolved.metric_accent,
                                         resolved.intensity)
     if resolved.drum_fills:
@@ -1357,8 +1446,19 @@ def shape_cadence(section, start_sub, end_sub, rising, swell=0.12, taper=0.25):
             voicing = ([chord_pcs[0], chord_pcs[-1]]
                        if is_power_chord_instrument(instrument) else chord_pcs)
             root = _nearest_pitch(voicing[0], min(event.pitch for event in closing))
-            for voice, pitch_class in zip(closing, voicing):
-                voice.pitch = max(0, min(127, root + ((pitch_class - voicing[0]) % 12)))
+            # Every closing voice takes a chord tone and every chord tone is sounded: a
+            # 7th chord kept its 4th voice at the old pitch, and two voices under a triad
+            # dropped the fifth (F_0013). Missing tones double the last voice; extra voices
+            # repeat the chord an octave up.
+            while len(closing) < len(voicing):
+                extra = closing[-1].copy()
+                events.append(extra)
+                closing.append(extra)
+            for index, voice in enumerate(closing):
+                pitch_class = voicing[index % len(voicing)]
+                octave = 12 * (index // len(voicing))
+                voice.pitch = _fold_into_midi_range(
+                    root + ((pitch_class - voicing[0]) % 12) + octave)
                 voice.degree = _degree_of(voice.pitch, ctx.scale_pitches)
         else:
             # Melodic cadence: choose the closing note first — above the passage for an
@@ -1493,7 +1593,7 @@ def shape_phrase_ending(section, mode=CADENCE_RELEASE, bars=1):
     the final note is held to the end of the section.
 
     The pitch height the ear reads as "tension" is a consequence of this, not the cause:
-    an open ending is unstable because of the degree it lands on (ToDo 4.0).
+    an open ending is unstable because of the degree it lands on.
     """
     ctx = section.context
     if not section.events or ctx.total_sub <= 0:
@@ -1631,7 +1731,7 @@ def apply_pitch_bends(section, settings=None):
                 strong = ma_utils.metric_weight(ctx.beat_in_bar(event.start_sub),
                                                 ctx.beats_per_bar)
                 if (interval and abs(interval) <= slide_limit and on_beat
-                        and strong >= ma_utils.metric_accents.get("secondary", 0.85)):
+                        and strong >= _strong_weight()):
                     ramp(instrument, event.start_sub, event.start_sub + gesture,
                          -interval * (depth // max(1, slide_limit)))
 
@@ -1655,11 +1755,11 @@ def apply_palm_mutes(section, settings=None):
     that is where the technique belongs.
     """
     settings = ma_utils.expression_settings if settings is None else settings
-    gate = float(settings.get("palm_mute_gate", 0)) if settings else 0
+    gate = _palm_mute_gate(settings)
     if gate <= 0:
         return section
     ctx = section.context
-    strong = ma_utils.metric_accents.get("secondary", 0.85)
+    strong = _strong_weight()
     for instrument, events in section.events.items():
         if not is_power_chord_instrument(instrument):
             continue
@@ -1698,7 +1798,7 @@ def add_fret_noise(section, settings=None):
                                 pitch=FRET_NOISE_PITCH,
                                 velocity=velocity, gate=1.0))
     if noises:
-        section.events.setdefault(FRET_NOISE, []).extend(noises)
+        section.technical.setdefault(FRET_NOISE, []).extend(noises)
         section.roles.setdefault(FRET_NOISE, None)
     return section
 
@@ -1718,16 +1818,26 @@ def apply_portamento(section, settings=None):
         if section.roles.get(instrument) not in (ROLE_LEAD, ROLE_BASS):
             continue
         ordered = sorted(events, key=lambda event: event.start_sub)
+        # One on/off span per run of consecutive legato steps: switching off at the end of
+        # each pair turned portamento off exactly where the run's third note starts (F_0014).
+        run_end = None
         for previous, current in zip(ordered, ordered[1:]):
             legato = previous.end_sub >= current.start_sub
             stepwise = 0 < abs(current.pitch - previous.pitch) <= 2
             if legato and stepwise:
-                section.add_control(instrument, previous.start_sub,
-                                    ma_utils.CC_PORTAMENTO_TIME, time_value)
-                section.add_control(instrument, previous.start_sub,
-                                    ma_utils.CC_PORTAMENTO, 127)
-                section.add_control(instrument, min(ctx.total_sub, current.end_sub),
+                if run_end is None:
+                    section.add_control(instrument, previous.start_sub,
+                                        ma_utils.CC_PORTAMENTO_TIME, time_value)
+                    section.add_control(instrument, previous.start_sub,
+                                        ma_utils.CC_PORTAMENTO, 127)
+                run_end = current.end_sub
+            elif run_end is not None:
+                section.add_control(instrument, min(ctx.total_sub, run_end),
                                     ma_utils.CC_PORTAMENTO, 0)
+                run_end = None
+        if run_end is not None:
+            section.add_control(instrument, min(ctx.total_sub, run_end),
+                                ma_utils.CC_PORTAMENTO, 0)
     return section
 
 
@@ -1745,9 +1855,9 @@ def articulation_of(event, ctx, settings=None):
     from the notes themselves.
     """
     settings = ma_utils.expression_settings if settings is None else settings
-    mute_gate = float(settings.get("palm_mute_gate", 0.34)) if settings else 0.34
+    mute_gate = _palm_mute_gate(settings)
     sustain_subs = int(round(float(settings.get("vibrato_beats", 2.0)) * ctx.subs_per_beat))
-    if event.gate <= mute_gate + 1e-9:
+    if mute_gate > 0 and event.gate <= mute_gate + 1e-9:
         return ARTICULATION_MUTED
     if sustain_subs and event.length_sub >= sustain_subs:
         return ARTICULATION_SUSTAIN
@@ -1783,7 +1893,8 @@ def apply_keyswitches(section, table=None, settings=None):
                                       pitch=int(pitch), velocity=KEYSWITCH_VELOCITY,
                                       gate=1.0))
             current = articulation
-        section.events[instrument].extend(switches)
+        if switches:
+            section.technical.setdefault(instrument, []).extend(switches)
     return section
 
 
@@ -1865,13 +1976,20 @@ def render_piece(piece, rng=None):
     if not piece.structure:
         raise ValueError("The piece structure is empty — add at least one section.")
 
-    midi_data = pretty_midi.PrettyMIDI(initial_tempo=piece.tempo)
+    # Open the file at the first section's tempo: a tempo inserted later at tick 0 would
+    # sort before the initial entry and lose to it (F_0005).
+    first = _as_entry(piece.structure[0]).section
+    if first not in piece.sections:
+        raise ValueError(f"Section '{first}' is not in the section library.")
+    opening_tempo = resolve_section(piece.sections[first], piece).tempo
+    midi_data = pretty_midi.PrettyMIDI(initial_tempo=opening_tempo, resolution=MIDI_RESOLUTION)
     rendered = {}
     combined = {}
     combined_controls = {}
     combined_bends = {}
+    controllers_written = {}   # instrument -> controller numbers changed so far
     offset = 0.0
-    prev_tempo = piece.tempo
+    prev_tempo = opening_tempo
     prev_signature = None  # None until the first section sets the opening signature
 
     for item in piece.structure:
@@ -1901,22 +2019,35 @@ def render_piece(piece, rng=None):
             section = section.copy()
             for name, kwargs in phrase_modifiers:
                 section = ma_utils.get_transformer(name)(section, **kwargs)
-        tracks, length = section.tracks(), section.length
+        tracks, length = section.tracks(include_technical=False), section.length
         for name, kwargs in note_modifiers:
             fn = ma_utils.get_transformer(name)
             tracks = {
                 inst: (notes if inst == DRUM_TRACK else fn(notes, **kwargs))
                 for inst, notes in tracks.items()
             }
+        for instrument, notes in section.technical_tracks().items():   # untransformed
+            tracks.setdefault(instrument, []).extend(notes)
         for instrument, notes in tracks.items():
             destination = combined.setdefault(instrument, [])
             for note in notes:
                 destination.append(pretty_midi.Note(velocity=note.velocity, pitch=note.pitch,
                                                     start=note.start + offset, end=note.end + offset))
-        for instrument, controls in section.control_changes().items():
+        section_controls = section.control_changes()
+        # A controller an earlier section changed and this one leaves alone would otherwise
+        # carry over (a dry section playing at the last swell's level): reset it (F_0008).
+        for instrument, numbers in controllers_written.items():
+            here = {control.number for control in section_controls.get(instrument, [])}
+            for number in sorted(numbers - here):
+                combined_controls[instrument].append(pretty_midi.ControlChange(
+                    number=number, value=ma_utils.GM_CONTROLLER_DEFAULTS[number], time=offset))
+        for instrument, controls in section_controls.items():
             combined_controls.setdefault(instrument, []).extend(
                 pretty_midi.ControlChange(number=control.number, value=control.value,
                                           time=control.time + offset) for control in controls)
+            controllers_written.setdefault(instrument, set()).update(
+                control.number for control in controls
+                if control.number in ma_utils.GM_CONTROLLER_DEFAULTS)
         for instrument, bends in section.pitch_bends().items():
             combined_bends.setdefault(instrument, []).extend(
                 pretty_midi.PitchBend(pitch=bend.pitch, time=bend.time + offset)

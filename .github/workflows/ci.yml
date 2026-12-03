@@ -1,9 +1,9 @@
 name: CI
 
 # Runs the test suite and a dependency vulnerability scan against an isolated
-# environment built from the pinned requirement files (ToDo 3.5). The venv isolation
-# fix (ToDo 1.1) only holds if nothing else leaks in, so the audit runs on a clean
-# environment that contains exactly the pinned runtime + dev dependencies.
+# environment built from the pinned requirement files. The local venv once inherited a
+# whole Anaconda base environment and its vulnerable packages; the audit therefore runs
+# on a clean environment that contains exactly the pinned runtime + dev dependencies.
 
 on:
   push:
@@ -15,19 +15,25 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
+# The job only reads the repository; the default token could also write to it.
+permissions:
+  contents: read
+
 jobs:
   test-and-audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to full commit SHAs (a tag can be moved to other code); the
+      # comment names the release each SHA is.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
 
       - name: Upgrade build tooling
-        # Keeps pip/setuptools/wheel off the versions flagged in ToDo 1.2.
+        # Keeps pip/setuptools/wheel off versions with known CVEs.
         run: python -m pip install --upgrade pip setuptools wheel
 
       - name: Install pinned dependencies

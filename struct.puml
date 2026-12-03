@@ -13,15 +13,21 @@ package "musicanvil" {
   class "MusicAnvil_GUI" as GUI <<module>> {
     .. tkinter interface ..
     +MusicGeneratorApp
+    +DrumEditor / +RoleEditor
+    +main()                       ' musicanvil-gui script
     +piece_to_project_dict(piece, filename)
-    +project_dict_to_piece(data)
+    +project_dict_to_piece(data)  ' refuses newer versions
+    +write_json_atomically(path, data)
     +fmt_mmss(seconds)
+    PROJECT_FORMAT / PROJECT_VERSION (3)
     __ built from declared metadata __
     ARTIC_PARAMS / TOGGLE_PARAMS  ' drive both tabs
     _build_transformer_params()   ' from ma_utils.transformer_params
     _MUSICAL_FIELDS (project format v3)
     SIGNATURE_OPTIONS / BEAT_MODE_OPTIONS
     INSTRUMENT_WIDTH / RHYTHM_WIDTH / SCALE_WIDTH
+    DRUM_WIDTH / BEAT_MODE_WIDTH / TRANSFORMER_WIDTH
+    section_editor_rows / override_row()  ' one row counter
     __ usability __
     Tooltip + help_for()          ' from config parameter_help
     describe_techniques(piece, spec)
@@ -43,9 +49,13 @@ package "musicanvil" {
     +generate_lead_line(...) / -_lead_events
     +generate_bass_line(...) / -_bass_events
     +generate_chord_line(...) / +sustain_chords
-    +derive_support_line(...) / -_support_events
+    +derive_support_line(...) / -_support_events / -_support_kept
+    +events_from_notes(notes, ctx, gate)
     .. shaping passes ..
     +accelerate_harmony(events, ctx, phrases)
+    +assign_phrases(events, ctx, phrases)
+    +merge_repeated_chords / +shape_phrase_ending
+    +accent_delta(...)
     +apply_metric_accents / +apply_drum_accents
     +apply_final_lengthening(events, ctx, phrases, factor)
     +apply_phrase_cadences(section, beats)
@@ -71,6 +81,8 @@ package "musicanvil" {
     __ constants __
     ROLES / ROLE_LEAD / ROLE_ACCOMPANIMENT / ROLE_BASS
     DRUM_TRACK / INSTRUMENT_PROGRAMS / VELOCITY_*
+    GM_PROGRAM_COUNT / MIDI_PITCH_MAX / MIDI_RESOLUTION
+    PHRASE_* / ARTICULATION_* / FRET_NOISE
     CADENCE_TENSION / CADENCE_RELEASE
   }
 
@@ -89,24 +101,27 @@ package "musicanvil" {
     +degree_stability(scale_name)
     +preferred_tendency_degree(scale_name)
     +diatonic_triad(scale_name, root_offset)
-    +generate_random_beat(...)
+    +generate_random_beat(..., rng)
     .. drums ..
     +adapt_drum_line(line, tempo, scaling, denominator)
     +fit_drum_line_to_bar(line, tempo, signature, ...)
     +pattern_beats(rhythm)
     .. transformer registry ..
     +BEAT_TRANSFORMERS / TRANSFORMER_SPECS
+    TRANSFORMER_NOTE / TRANSFORMER_PHRASE
     +register_transformer(name, fn, kind, params)
     +get_transformer / +transformer_kind / +transformer_params
     +tone_shift(beat, n) / +invert(beat)
     .. midi io ..
     +write_notes_to_midi(...) / +write_instruments_to_midi(...)
     +print_midi_notes_detailed(path)
+    .. console helpers (not in the pipeline) ..
+    +get_notes_from_user() / +get_notes_from_multiple_instruments()
     __ preset data (from config) __
     notes_in_octave / scale_definitions / chord_definitions
     drum_pitches / drum_lines / drum_pattern_beats / drum_fill
-    chord_palette_extensions / metric_accents / rhythm_cell / BEAT_MODES
-    CC_* controller numbers / expression_settings
+    chord_palette_extensions / metric_accents / rhythm_cell / BEAT_MODES / BEAT_MODE_*
+    CC_* controller numbers / GM_CONTROLLER_DEFAULTS / expression_settings
     power_chord_programs / POWER_CHORD / keyswitches
   }
 
@@ -117,7 +132,7 @@ package "musicanvil" {
     rhythm_cell / metric_accents / expression
     power_chord_programs / keyswitches
     beat_modes / instrument_programs / velocities
-    piece_defaults / gui
+    piece_defaults / gui / parameter_help
   }
 
   package "piece model (dataclasses)" as Model {
@@ -154,7 +169,7 @@ package "musicanvil" {
     }
   }
 
-  package "musical time (ToDo 4.7)" as MusicalTime {
+  package "musical time" as MusicalTime {
     class RenderContext {
       tempo / signature / beat_len
       sub_unit / subs_per_beat / max_note_sub
@@ -194,7 +209,8 @@ package "musicanvil" {
       roles : dict[instrument, ROLE_*]
       controls : dict[instrument, [ControlEvent]]
       bends : dict[instrument, [BendEvent]]
-      +tracks() / +copy()
+      technical : dict[instrument, [NoteEvent]]  ' keyswitches, fret noise
+      +tracks(include_technical) / +technical_tracks() / +copy()
       +control_changes() / +pitch_bends()
       +add_control(...) / +add_bend(...)
     }
@@ -270,13 +286,17 @@ note right of Engine
     plan_phrases -> make_cell -> generate_* (NoteEvent)
     -> accelerate_harmony -> metric accents
     -> final lengthening -> phrase cadences
-    -> drum fills -> expression (CC/bends,
-       palm mutes, portamento, fret noise)
-    -> keyswitches -> materialise
+    -> supports copied from the shaped lines
+    -> drum accents -> drum fills
+    -> expression (CC/bends, palm mutes,
+       portamento, fret noise) -> keyswitches
+    -> materialise (>= 1 tick per note)
   render_piece renders each library section once,
-  reuses it at every occurrence, and emits a
-  tempo-change and a time-signature event at each
-  boundary where they change.
+  reuses it at every occurrence, opens at the
+  first section's tempo, emits a tempo-change and
+  a time-signature event at each boundary where
+  they change, and resets controllers a section
+  does not write to GM_CONTROLLER_DEFAULTS.
 end note
 
 note bottom of Utils

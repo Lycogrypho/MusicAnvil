@@ -306,13 +306,13 @@ class TestSupportDerivation(unittest.TestCase):
     def test_lead_support_only_even_beats(self):
         beat_len = MusicAnvil.beat_seconds(120, 4)
         for note in self.tracks.get("Violin", []):
-            beat = int(round(note.start / beat_len))
+            beat = int(note.start / beat_len + 1e-9)       # the beat it starts in (F_0011)
             self.assertEqual(beat % 2, 0)
 
     def test_accompaniment_support_only_bar_head(self):
         beat_len = MusicAnvil.beat_seconds(120, 4)
         for note in self.tracks.get("Trumpet", []):
-            beat_in_bar = int(round(note.start / beat_len)) % 4
+            beat_in_bar = int(note.start / beat_len + 1e-9) % 4   # F_0011
             self.assertLess(beat_in_bar, 2)
 
     def test_supports_are_quieter_than_their_main_line(self):
@@ -2139,8 +2139,10 @@ class TestPlayingTechnique(unittest.TestCase):
         settings = dict(ma_utils.expression_settings)
         settings["fret_noise"] = True
         MusicAnvil.add_fret_noise(section, settings)
-        self.assertIn(MusicAnvil.FRET_NOISE, section.events)
-        self.assertTrue(section.events[MusicAnvil.FRET_NOISE])
+        # Fret noise is technical, not musical: it rides apart from the shaped events (F_0015).
+        self.assertIn(MusicAnvil.FRET_NOISE, section.technical)
+        self.assertTrue(section.technical[MusicAnvil.FRET_NOISE])
+        self.assertIn(MusicAnvil.FRET_NOISE, section.tracks())
 
     def test_fret_noise_sits_just_before_a_phrase(self):
         section = self._render()
@@ -2149,7 +2151,7 @@ class TestPlayingTechnique(unittest.TestCase):
         MusicAnvil.add_fret_noise(section, settings)
         ctx = section.context
         starts = {phrase.start_beat * ctx.subs_per_beat for phrase in section.phrases}
-        for event in section.events[MusicAnvil.FRET_NOISE]:
+        for event in section.technical[MusicAnvil.FRET_NOISE]:
             self.assertIn(event.end_sub, starts)
 
     def test_fret_noise_is_a_known_instrument(self):
@@ -2196,7 +2198,8 @@ class TestKeyswitches(unittest.TestCase):
         return MusicAnvil._render_section_events(resolved, random.Random(seed))
 
     def _switches(self, section, instrument="Piano"):
-        return [e for e in section.events[instrument]
+        # Keyswitches ride in section.technical, out of reach of the transformers (F_0015).
+        return [e for e in section.technical.get(instrument, [])
                 if e.velocity == MusicAnvil.KEYSWITCH_VELOCITY]
 
     def test_nothing_happens_without_a_table(self):
@@ -2530,6 +2533,286 @@ class TestDrumPatternFollowsSignature(unittest.TestCase):
         latest = max(n.start for n in drums)
         self.assertGreaterEqual(latest, 3 * beat - 1e-9,
                                 "the 4th beat of the bar was left silent")
+
+
+def _roles(lead="Piano", accompaniment=None, bass="Electric Bass"):
+    roles = {MusicAnvil.ROLE_LEAD: MusicAnvil.RoleAssignment(lead),
+             MusicAnvil.ROLE_BASS: MusicAnvil.RoleAssignment(bass)}
+    if accompaniment:
+        roles[MusicAnvil.ROLE_ACCOMPANIMENT] = MusicAnvil.RoleAssignment(accompaniment)
+    return roles
+
+
+def _write_and_reread(midi):
+    fd, path = tempfile.mkstemp(suffix=".mid")
+    os.close(fd)
+    try:
+        midi.write(path)
+        return pretty_midi.PrettyMIDI(path)
+    finally:
+        os.remove(path)
+
+
+class TestPitchRange(unittest.TestCase):
+    """F_0004 — no rendered pitch may leave the MIDI range 0-127."""
+
+    def test_a_high_tonic_renders_and_writes(self):
+        piece = MusicAnvil.PieceSpec(tonic="A", tonic_octave=6,
+                                     roles=_roles(accompaniment="Guitar"),
+                                     sections={"A": MusicAnvil.SectionSpec("A", bars=8)},
+                                     structure=["A"])
+        for seed in range(5):
+            with self.subTest(seed=seed):
+                midi = MusicAnvil.render_piece(piece, random.Random(seed))
+                pitches = [n.pitch for i in midi.instruments for n in i.notes]
+                self.assertLessEqual(max(pitches), 127)
+                _write_and_reread(midi)          # raised ValueError before the fix
+
+    def test_scale_pitches_stay_in_range(self):
+        pitches = MusicAnvil._scale_pitches("major", "A", 6)
+        self.assertTrue(pitches)
+        self.assertLessEqual(max(pitches), 127)
+
+    def test_a_scale_entirely_out_of_range_is_refused(self):
+        with self.assertRaises(ValueError):
+            MusicAnvil._scale_pitches("major", "C", 11)
+
+    def test_chord_tones_are_folded_into_range(self):
+        voicing = MusicAnvil._voice_chord_for_beat(
+            [120, 124], 120, set(range(12)), 0, set(), {}, octave_shift=1)
+        self.assertIsNotNone(voicing)
+        self.assertTrue(all(0 <= p <= 127 for p in voicing), voicing)
+
+
+class TestOpeningTempo(unittest.TestCase):
+    """F_0005 — a tempo override on the first section must reach the tempo map."""
+
+    def _piece(self):
+        return MusicAnvil.PieceSpec(tempo=120, roles=_roles(),
+                                    sections={"A": MusicAnvil.SectionSpec("A", bars=2, tempo=60),
+                                              "B": MusicAnvil.SectionSpec("B", bars=2)},
+                                    structure=["A", "B"])
+
+    def test_the_file_opens_at_the_first_sections_tempo(self):
+        midi = MusicAnvil.render_piece(self._piece(), random.Random(1))
+        _, tempi = midi.get_tempo_changes()
+        self.assertEqual([round(t) for t in tempi], [60, 120])   # no stale tick-0 entry
+
+    def test_the_written_file_keeps_both_tempi(self):
+        reread = _write_and_reread(MusicAnvil.render_piece(self._piece(), random.Random(1)))
+        times, tempi = reread.get_tempo_changes()
+        self.assertEqual([round(t) for t in tempi], [60, 120])
+        self.assertAlmostEqual(times[1], MusicAnvil.section_seconds(2, 60, (4, 4)), places=2)
+
+
+class TestNoStuckNotes(unittest.TestCase):
+    """F_0007 — a zero gate must not produce notes that hang until the next note."""
+
+    def test_zero_gates_write_no_zero_length_notes(self):
+        piece = MusicAnvil.PieceSpec(bass_gate=0.0, chord_gate=0.0,
+                                     roles=_roles(accompaniment="Guitar"),
+                                     sections={"A": MusicAnvil.SectionSpec("A", bars=4)},
+                                     structure=["A"])
+        midi = MusicAnvil.render_piece(piece, random.Random(3))
+        for instrument in midi.instruments:
+            for note in instrument.notes:
+                self.assertGreater(note.end, note.start, instrument.name)
+        beat = MusicAnvil.beat_seconds(piece.tempo, 4)
+        for instrument in _write_and_reread(midi).instruments:
+            for note in instrument.notes:
+                self.assertLessEqual(note.end - note.start, 4 * beat + 1e-6, instrument.name)
+
+    def test_a_tiny_gate_still_sounds_for_at_least_one_tick(self):
+        piece = MusicAnvil.PieceSpec(bass_gate=0.0001, roles=_roles(),
+                                     sections={"A": MusicAnvil.SectionSpec("A", bars=2)},
+                                     structure=["A"])
+        reread = _write_and_reread(MusicAnvil.render_piece(piece, random.Random(3)))
+        bass = next(i for i in reread.instruments if i.name == "Electric Bass")
+        lengths = [n.end - n.start for n in bass.notes]
+        self.assertTrue(lengths)
+        self.assertTrue(all(length > 0 for length in lengths))
+        # Phrase-final notes are lengthened to a full gate by design; the tiny-gate ones
+        # must stay tiny after the write instead of hanging until the next note-on.
+        self.assertLess(min(lengths), 0.01)
+
+
+class TestControllersResetBetweenSections(unittest.TestCase):
+    """F_0008 — a section with expression off must not inherit the previous swell."""
+
+    def test_expression_and_sends_return_to_their_defaults(self):
+        piece = MusicAnvil.PieceSpec(expression=True, roles=_roles(),
+                                     sections={"A": MusicAnvil.SectionSpec("A", bars=2),
+                                               "B": MusicAnvil.SectionSpec("B", bars=2,
+                                                                           expression=False)},
+                                     structure=["A", "B"])
+        midi = MusicAnvil.render_piece(piece, random.Random(2))
+        b_start = MusicAnvil.section_seconds(2, piece.tempo, piece.signature)
+        checked = 0
+        for instrument in midi.instruments:
+            for number, default in ma_utils.GM_CONTROLLER_DEFAULTS.items():
+                before = [c for c in instrument.control_changes
+                          if c.number == number and c.time < b_start - 1e-9]
+                if not before:
+                    continue
+                in_b = [c for c in instrument.control_changes
+                        if c.number == number and c.time >= b_start - 1e-9]
+                with self.subTest(instrument=instrument.name, cc=number):
+                    self.assertTrue(in_b, "no reset at the start of the dry section")
+                    first = min(in_b, key=lambda c: c.time)
+                    self.assertAlmostEqual(first.time, b_start, places=6)
+                    self.assertEqual(first.value, default)
+                    checked += 1
+        self.assertGreater(checked, 0, "section A wrote no controllers to test against")
+
+
+class TestCadenceVoicesEveryChordTone(unittest.TestCase):
+    """F_0013 — a chordal cadence must voice every closing note and every chord tone."""
+
+    def _section_with_closing(self, pitches):
+        piece = MusicAnvil.PieceSpec(scale="major", tonic="C", auto_cadence=False,
+                                     roles=_roles(accompaniment="Guitar"),
+                                     sections={"A": MusicAnvil.SectionSpec("A", bars=1)},
+                                     structure=["A"])
+        resolved = MusicAnvil.resolve_section(piece.sections["A"], piece)
+        section = MusicAnvil._render_section_events(resolved, random.Random(1))
+        ctx = section.context
+        start = ctx.total_sub - ctx.subs_per_beat
+        section.events = {"Guitar": [MusicAnvil.NoteEvent(start_sub=start,
+                                                           length_sub=ctx.subs_per_beat,
+                                                           pitch=p, velocity=80)
+                                     for p in pitches]}
+        section.roles = {"Guitar": MusicAnvil.ROLE_ACCOMPANIMENT}
+        MusicAnvil.shape_cadence(section, start, ctx.total_sub, rising=False)
+        return [e.pitch for e in section.events["Guitar"] if e.start_sub == start]
+
+    def test_a_seventh_chord_keeps_no_stale_voice(self):
+        pitches = self._section_with_closing([62, 65, 69, 71])          # D F A B
+        self.assertEqual(len(pitches), 4)
+        self.assertTrue({p % 12 for p in pitches} <= {0, 4, 7}, pitches)  # tonic triad only
+
+    def test_two_voices_still_sound_the_whole_triad(self):
+        pitches = self._section_with_closing([62, 69])
+        self.assertEqual({p % 12 for p in pitches}, {0, 4, 7})
+
+
+class TestPortamentoSpansAWholeRun(unittest.TestCase):
+    """F_0014 — portamento stays on through a stepwise legato run of three or more notes."""
+
+    def test_the_third_note_of_a_run_still_glides(self):
+        piece = MusicAnvil.PieceSpec(roles=_roles(),
+                                     sections={"A": MusicAnvil.SectionSpec("A", bars=1)},
+                                     structure=["A"])
+        resolved = MusicAnvil.resolve_section(piece.sections["A"], piece)
+        section = MusicAnvil._render_section_events(resolved, random.Random(1))
+        section.controls = {}
+        step = section.context.subs_per_beat
+        run = [MusicAnvil.NoteEvent(start_sub=i * step, length_sub=step, pitch=p, velocity=80)
+               for i, p in enumerate((60, 62, 64))]                   # C D E, legato
+        section.events = {"Piano": run}
+        section.roles = {"Piano": MusicAnvil.ROLE_LEAD}
+        MusicAnvil.apply_portamento(section, {"portamento": True, "portamento_time": 24})
+        switches = sorted((c.time, c.value) for c in section.control_changes()["Piano"]
+                          if c.number == ma_utils.CC_PORTAMENTO)
+        third_start = section.context.seconds(2 * step)
+        state = [value for time, value in switches if time <= third_start + 1e-9][-1]
+        self.assertEqual(state, 127, switches)
+        self.assertEqual(switches[-1][1], 0, "portamento must be switched off after the run")
+
+
+class TestTechnicalNotesAreNotMusic(unittest.TestCase):
+    """F_0015 — keyswitches and fret noise must not be reshaped or transposed as melody."""
+
+    TABLE = {"Piano": {"muted": 20, "sustain": 21, "normal": 22}}
+
+    def _piece(self, modifiers):
+        return MusicAnvil.PieceSpec(roles=_roles(),
+                                    sections={"A": MusicAnvil.SectionSpec("A", bars=2)},
+                                    structure=[MusicAnvil.StructureEntry("A", modifiers=modifiers)])
+
+    def test_keyswitches_survive_a_transposition(self):
+        with patch.dict(ma_utils.keyswitches, self.TABLE, clear=True):
+            midi = MusicAnvil.render_piece(self._piece([("tone_shift", {"n": 5})]),
+                                           random.Random(4))
+        piano = next(i for i in midi.instruments if i.name == "Piano")
+        low = {n.pitch for n in piano.notes if n.pitch < 30}
+        self.assertTrue(low, "no keyswitch was written")
+        self.assertLessEqual(low, {20, 21, 22}, "a keyswitch was transposed")
+
+    def test_keyswitches_are_kept_out_of_the_musical_events(self):
+        piece = self._piece([])
+        resolved = MusicAnvil.resolve_section(piece.sections["A"], piece)
+        with patch.dict(ma_utils.keyswitches, self.TABLE, clear=True):
+            section = MusicAnvil._render_section_events(resolved, random.Random(4))
+        self.assertTrue(all(e.pitch >= 30 for e in section.events["Piano"]))
+        self.assertTrue(section.technical.get("Piano"))
+        tracks = section.tracks()                              # still written to the file
+        self.assertTrue(any(n.pitch in (20, 21, 22) for n in tracks["Piano"]))
+
+
+class TestPalmMuteGateHasOneDefinition(unittest.TestCase):
+    """F_0024 — the palm-mute pass and the articulation classifier must agree on the gate."""
+
+    def test_without_the_setting_nothing_is_muted_or_classified_muted(self):
+        from types import SimpleNamespace
+        settings = {"vibrato_beats": 2.0}                       # no palm_mute_gate
+        ctx = SimpleNamespace(subs_per_beat=4)
+        short = MusicAnvil.NoteEvent(start_sub=0, length_sub=2, pitch=40, velocity=80, gate=0.3)
+        self.assertNotEqual(MusicAnvil.articulation_of(short, ctx, settings),
+                            MusicAnvil.ARTICULATION_MUTED)
+
+    def test_with_the_setting_both_use_it(self):
+        from types import SimpleNamespace
+        settings = {"vibrato_beats": 2.0, "palm_mute_gate": 0.5}
+        ctx = SimpleNamespace(subs_per_beat=4)
+        choked = MusicAnvil.NoteEvent(start_sub=0, length_sub=2, pitch=40, velocity=80, gate=0.5)
+        self.assertEqual(MusicAnvil.articulation_of(choked, ctx, settings),
+                         MusicAnvil.ARTICULATION_MUTED)
+
+
+class TestSupportBeatAttribution(unittest.TestCase):
+    """F_0011 — an off-beat note belongs to the beat it starts in, not the nearest one."""
+
+    def test_derive_support_line_uses_the_beat_the_note_starts_in(self):
+        beat = 0.5
+        notes = [pretty_midi.Note(velocity=90, pitch=60, start=b * beat, end=b * beat + 0.1)
+                 for b in (0.5, 1.5, 3.5)]
+        even = MusicAnvil.derive_support_line(notes, beat, 4, "even-beats")
+        first = MusicAnvil.derive_support_line(notes, beat, 4, "bar-first-beat")
+        self.assertEqual([n.start for n in even], [0.25])
+        self.assertEqual([n.start for n in first], [0.25])
+
+    def test_support_events_use_the_beat_the_event_starts_in(self):
+        from types import SimpleNamespace
+        ctx = SimpleNamespace(subs_per_beat=4, beats_per_bar=4)
+        events = [MusicAnvil.NoteEvent(start_sub=s, length_sub=1, pitch=60, velocity=90)
+                  for s in (2, 6, 14)]                       # beats 0.5, 1.5, 3.5
+        even = MusicAnvil._support_events(events, ctx, "even-beats")
+        first = MusicAnvil._support_events(events, ctx, "bar-first-beat")
+        self.assertEqual([e.start_sub for e in even], [2])
+        self.assertEqual([e.start_sub for e in first], [2])
+
+    def test_every_support_stays_a_subset_of_its_shaped_main_line(self):
+        roles = _roles(accompaniment="Guitar")
+        roles[MusicAnvil.ROLE_LEAD].supports = ["Violin"]
+        roles[MusicAnvil.ROLE_ACCOMPANIMENT].supports = ["Trumpet"]
+        roles[MusicAnvil.ROLE_BASS].supports = ["Cello"]
+        piece = MusicAnvil.PieceSpec(roles=roles,
+                                     sections={"A": MusicAnvil.SectionSpec("A", bars=4)},
+                                     structure=["A"])
+        resolved = MusicAnvil.resolve_section(piece.sections["A"], piece)
+        pairs = (("Violin", "Piano"), ("Trumpet", "Guitar"), ("Cello", "Electric Bass"))
+        for seed in range(20):
+            tracks, _ = MusicAnvil.render_section(resolved, random.Random(seed))
+            for support, main in pairs:
+                main_notes = {(n.pitch, round(n.start, 6), round(n.end, 6))
+                              for n in tracks[main]}
+                by_position = {(n.pitch, round(n.start, 6)): n.velocity for n in tracks[main]}
+                for note in tracks.get(support, []):
+                    with self.subTest(seed=seed, support=support):
+                        self.assertIn((note.pitch, round(note.start, 6), round(note.end, 6)),
+                                      main_notes)
+                        self.assertLessEqual(note.velocity,
+                                             by_position[(note.pitch, round(note.start, 6))])
 
 
 if __name__ == "__main__":

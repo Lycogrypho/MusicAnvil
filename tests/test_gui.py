@@ -867,5 +867,280 @@ class TestTechniqueSummary(unittest.TestCase):
             self.assertIn("Techniques", text)
 
 
+class _FakeVar:
+    """A tk variable stand-in that actually stores what is set."""
+
+    def __init__(self, value=""):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+# Non-default values for every Main-tab parameter (strings, as an Entry returns them).
+_NON_DEFAULT_ARTIC = {
+    "lead_rest_prob": "0.4", "lead_sustain": "1.3", "lead_velocity_jitter": "7",
+    "lead_step_bias": "0.2", "bass_gate": "0.6", "chord_gate": "0.7",
+    "chord_octave_shift": "-1", "phrase_bars": "2", "metric_accent": "9",
+    "intensity": "1.7", "final_lengthening": "1.4", "lead_syncopation": "0.3",
+    "cadence_beats": "3",
+}
+
+
+class TestPieceSpecCarriesEveryParameter(unittest.TestCase):
+    """F_0002 — every Main-tab entry and switch must reach the PieceSpec (Generate and Save)."""
+
+    def test_every_artic_and_toggle_value_reaches_the_piece(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            app = gui_mod.MusicGeneratorApp(MagicMock())
+            self.assertEqual({k for k, *_ in gui_mod.ARTIC_PARAMS}, set(_NON_DEFAULT_ARTIC))
+            for key, raw in _NON_DEFAULT_ARTIC.items():
+                app.artic_vars[key] = _FakeVar(raw)
+            from musicanvil import MusicAnvil as MA
+            defaults = MA.PieceSpec()
+            for key, *_ in gui_mod.TOGGLE_PARAMS:
+                app.toggle_vars[key] = _FakeVar(not getattr(defaults, key))
+            app.tempo_var = _FakeVar("120")
+            app.signature_var = _FakeVar("4/4")
+            app.scale_var = _FakeVar("major")
+            app.tonic_var = _FakeVar("C")
+            app.tonic_octave_var = _FakeVar("4")
+            app.beat_mode_var = _FakeVar(gui_mod.BEAT_MODE_OPTIONS[0])
+            piece = app._current_piece_spec(require_lead=False)
+            for key, _label, _default, is_int in gui_mod.ARTIC_PARAMS:
+                raw = _NON_DEFAULT_ARTIC[key]
+                with self.subTest(key=key):
+                    self.assertEqual(getattr(piece, key), int(raw) if is_int else float(raw))
+            for key, *_ in gui_mod.TOGGLE_PARAMS:
+                with self.subTest(key=key):
+                    self.assertEqual(getattr(piece, key), not getattr(defaults, key))
+
+
+class TestMoveSelection(unittest.TestCase):
+    """F_0012 — Move Up/Down must move every selected occurrence, not just the first."""
+
+    def _app(self, gui_mod, selection):
+        from musicanvil import MusicAnvil as MA
+        app = gui_mod.MusicGeneratorApp(MagicMock())
+        app.structure = [MA.StructureEntry(section=name) for name in "ABCDE"]
+        app.structure_listbox.curselection = MagicMock(return_value=selection)
+        return app
+
+    def _order(self, app):
+        return "".join(entry.section for entry in app.structure)
+
+    def test_a_block_moves_up_together(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            app = self._app(gui_mod, (1, 2))
+            app._move_in_structure(-1)
+            self.assertEqual(self._order(app), "BCADE")
+
+    def test_a_scattered_selection_moves_down_together(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            app = self._app(gui_mod, (0, 2))
+            app._move_in_structure(1)
+            self.assertEqual(self._order(app), "BADCE")
+
+    def test_nothing_moves_past_the_edge(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            app = self._app(gui_mod, (0, 3))
+            app._move_in_structure(-1)
+            self.assertEqual(self._order(app), "ABCDE")
+
+    def test_the_moved_items_stay_selected(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            app = self._app(gui_mod, (1, 2))
+            app._move_in_structure(-1)
+            selected = [c.args[0] for c in app.structure_listbox.selection_set.call_args_list]
+            self.assertEqual(selected[-2:], [0, 1])
+
+
+class TestSectionEditorLayout(unittest.TestCase):
+    """F_0009 — no two section-editor rows may share a grid row (they drew on top of each
+    other), and the override rows must come from the parameter tables."""
+
+    def test_rows_are_unique_and_cover_every_parameter(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            app = gui_mod.MusicGeneratorApp(MagicMock())
+            rows = app.section_editor_rows
+            self.assertEqual(len(set(rows.values())), len(rows), rows)
+            expected = {key for key, *_ in gui_mod.ARTIC_PARAMS}
+            expected |= {key for key, *_ in gui_mod.TOGGLE_PARAMS}
+            expected |= {"tempo", "signature", "rhythm", "scale", "tonic", "tonic_octave",
+                         "beat_mode", "drums", "roles_override", "roles_editor",
+                         "techniques", "duration"}
+            self.assertEqual(set(rows), expected)
+            self.assertNotIn(0, rows.values(), "row 0 holds Bars")
+
+    def test_list_widths_are_computed_from_their_names(self):
+        """F_0025 — the beat-mode and transformer lists are sized from their longest name."""
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            self.assertGreaterEqual(gui_mod.BEAT_MODE_WIDTH,
+                                    max(len(n) for n in gui_mod.BEAT_MODE_OPTIONS))
+            self.assertGreaterEqual(gui_mod.TRANSFORMER_WIDTH,
+                                    max(len(n) for n in gui_mod.TRANSFORMER_OPTIONS))
+
+
+class TestInvalidOverrideKeepsOtherEdits(unittest.TestCase):
+    """F_0019 — one invalid override must not silently discard every other edit."""
+
+    def test_roles_are_saved_and_the_bad_field_is_named(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            from musicanvil import MusicAnvil as MA
+            app = gui_mod.MusicGeneratorApp(MagicMock())
+            app.sec_override = {key: (_FakeVar(False), _FakeVar("")) for key in app.sec_override}
+            app.sec_override["tempo"] = (_FakeVar(True), _FakeVar(""))      # ticked, empty
+            app.bars_var = _FakeVar("4")
+            app._sec_drums_override_var = _FakeVar(False)
+            app.sec_roles_override_var = _FakeVar(True)
+            new_roles = {MA.ROLE_LEAD: MA.RoleAssignment("Violin")}
+            app.sec_roles.get_roles = MagicMock(return_value=new_roles)
+            app._selected_library_name = MagicMock(return_value="Verse")
+            app._autosave_enabled = True
+            app._auto_save_section()
+            self.assertEqual(app.sections["Verse"].roles, new_roles)
+            self.assertIsNone(app.sections["Verse"].tempo)
+            text = app.sec_duration_label.config.call_args.kwargs["text"]
+            self.assertIn("tempo", text.lower())
+
+
+class TestAtomicProjectSave(unittest.TestCase):
+    """F_0020 — a failed save must leave the previous project file intact."""
+
+    def test_a_serialisation_error_keeps_the_old_file(self):
+        import os
+        import tempfile
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            with tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "song.json")
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write('{"old": true}')
+                with self.assertRaises(TypeError):
+                    gui_mod.write_json_atomically(path, {"bad": object()})
+                with open(path, "r", encoding="utf-8") as handle:
+                    self.assertEqual(json.load(handle), {"old": True})
+                self.assertEqual(os.listdir(folder), ["song.json"], "temporary file left behind")
+
+    def test_a_successful_save_replaces_the_file(self):
+        import os
+        import tempfile
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            with tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "song.json")
+                gui_mod.write_json_atomically(path, {"new": 1})
+                with open(path, "r", encoding="utf-8") as handle:
+                    self.assertEqual(json.load(handle), {"new": 1})
+
+
+class TestOpeningResetsState(unittest.TestCase):
+    """F_0021 — opening a project must not keep the previous project's editor state, and
+    a file from a newer MusicAnvil must be refused rather than half-read."""
+
+    def test_a_newer_format_version_is_refused(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            from musicanvil import MusicAnvil as MA
+            data = gui_mod.piece_to_project_dict(MA.PieceSpec(), filename="x")
+            data["version"] = gui_mod.PROJECT_VERSION + 1
+            with self.assertRaises(ValueError) as ctx:
+                gui_mod.project_dict_to_piece(data)
+            self.assertIn("newer", str(ctx.exception))
+
+    def test_editor_and_modifier_stack_are_cleared(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            from musicanvil import MusicAnvil as MA
+            app = gui_mod.MusicGeneratorApp(MagicMock())
+            app.sec_override = {key: (_FakeVar(True), _FakeVar("9")) for key in app.sec_override}
+            app.modifier_stack = [("tension", {})]
+            app.transform_var = _FakeVar("tone_shift")
+            app._apply_piece_spec(MA.PieceSpec(sections={}, structure=[]))
+            self.assertEqual(app.modifier_stack, [])
+            self.assertEqual(app.transform_var.get(), gui_mod.NONE_CHOICE)
+            for key, (check_var, value_var) in app.sec_override.items():
+                with self.subTest(key=key):
+                    self.assertFalse(check_var.get())
+                    self.assertEqual(value_var.get(), "")
+
+
+class TestEntryPoint(unittest.TestCase):
+    """F_0027 — an installed package must offer a command that starts the GUI."""
+
+    def test_main_builds_the_app_and_runs_the_loop(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            with patch.object(gui_mod, "MusicGeneratorApp") as app_cls:
+                gui_mod.main()
+            root = gui_mod.tk.Tk.return_value
+            app_cls.assert_called_once_with(root)
+            root.mainloop.assert_called_once()
+
+    def test_pyproject_declares_the_gui_script(self):
+        import os
+        import tomllib
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "pyproject.toml"), "rb") as handle:
+            scripts = tomllib.load(handle)["project"]["gui-scripts"]
+        self.assertEqual(scripts.get("musicanvil-gui"), "musicanvil.MusicAnvil_GUI:main")
+
+
+class TestSectionEditorLoadsEveryOverride(unittest.TestCase):
+    """F_0003 — _load_section must show every override _build_section_spec writes."""
+
+    def _app(self, gui_mod):
+        app = gui_mod.MusicGeneratorApp(MagicMock())
+        app.sec_override = {key: (_FakeVar(False), _FakeVar("")) for key in app.sec_override}
+        app.bars_var = _FakeVar("")
+        app._sec_drums_override_var = _FakeVar(False)
+        app.sec_roles_override_var = _FakeVar(False)
+        return app
+
+    def _section(self, MA):
+        values = {}
+        for key, raw in _NON_DEFAULT_ARTIC.items():
+            values[key] = int(raw) if raw.lstrip("-").isdigit() else float(raw)
+        return MA.SectionSpec(name="Verse", bars=6, auto_cadence=False, drum_fills=True,
+                              expression=False, **values)
+
+    def test_every_override_round_trips_through_the_editor(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            from musicanvil import MusicAnvil as MA
+            app = self._app(gui_mod)
+            original = self._section(MA)
+            app.sections["Verse"] = original
+            app._selected_library_name = MagicMock(return_value="Verse")
+            app._load_section()
+            self.assertEqual(app._build_section_spec("Verse"), original)
+
+    def test_overrides_do_not_leak_into_the_next_section(self):
+        with _patched_tk():
+            gui_mod = _fresh_gui_module()
+            from musicanvil import MusicAnvil as MA
+            app = self._app(gui_mod)
+            app.sections["Verse"] = self._section(MA)
+            app.sections["Chorus"] = MA.SectionSpec(name="Chorus", bars=4)
+            app._selected_library_name = MagicMock(return_value="Verse")
+            app._load_section()
+            for key, *_ in gui_mod.ARTIC_PARAMS:          # the user has typed in every field
+                app.sec_override[key] = (_FakeVar(True), _FakeVar(_NON_DEFAULT_ARTIC[key]))
+            app._selected_library_name = MagicMock(return_value="Chorus")
+            app._load_section()
+            self.assertEqual(app._build_section_spec("Chorus"), app.sections["Chorus"])
+
+
 if __name__ == "__main__":
     unittest.main()

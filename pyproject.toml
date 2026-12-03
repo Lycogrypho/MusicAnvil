@@ -9,6 +9,7 @@ description = "Procedural MIDI music generation — scales, chords, drum pattern
 readme = "README.md"
 requires-python = ">=3.13"
 license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 authors = [{ name = "Cosimo Attanasi" }]
 keywords = ["midi", "music", "generation", "pretty_midi", "composition"]
 classifiers = [
@@ -20,8 +21,13 @@ classifiers = [
 # reproducible installs, and requirements-dev.txt carries the test/audit tooling.
 dependencies = ["pretty_midi==0.2.11"]
 
+# `pip install .` then offers the GUI as a command. tkinter itself ships with the
+# python.org installers; on Linux it is the system package python3-tk.
+[project.gui-scripts]
+musicanvil-gui = "musicanvil.MusicAnvil_GUI:main"
+
 [project.optional-dependencies]
-dev = ["pytest==9.1.1", "pip-audit==2.10.1"]
+dev = ["pytest==9.1.1", "pip-audit==2.10.1", "pyinstaller==6.22.3"]
 
 [tool.setuptools]
 packages = ["musicanvil"]
