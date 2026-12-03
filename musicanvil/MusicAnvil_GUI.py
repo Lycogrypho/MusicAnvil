@@ -1,5 +1,6 @@
 import json
 import os
+import tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -24,6 +25,7 @@ INSTRUMENT_WIDTH = max(len(name) for name in MELODIC_INSTRUMENTS) + 2
 RHYTHM_WIDTH = max(len(name) for name in ma_utils.drum_lines) + 2
 SCALE_WIDTH = max(len(name) for name in ma_utils.scale_definitions) + 2
 DRUM_WIDTH = max(len(name) for name in ma_utils.drum_pitches) + 2
+BEAT_MODE_WIDTH = max(len(label) for label in ma_utils.BEAT_MODES) + 2
 
 # key -> one-sentence explanation, shown as a balloon and in the info line at the bottom
 # of the Main tab. Lives in the configuration so the wording can be edited without code.
@@ -39,6 +41,7 @@ BOOL_CHOICES = ("yes", "no")
 SIGNATURE_OPTIONS = _GUI["signature_options"]
 OCTAVE_OPTIONS = _GUI["octave_options"]
 TRANSFORMER_OPTIONS = [NONE_CHOICE] + sorted(ma_utils.BEAT_TRANSFORMERS)
+TRANSFORMER_WIDTH = max(len(name) for name in TRANSFORMER_OPTIONS) + 2
 BEAT_MODE_OPTIONS = list(ma_utils.BEAT_MODES.keys())
 DRUM_INSTRUMENTS = list(ma_utils.drum_pitches.keys())
 DEFAULT_SECTION_NAMES = _GUI["default_section_names"]
@@ -52,7 +55,7 @@ ARTIC_PARAMS = [
     ("bass_gate",            "Bass Gate (0–1):",       str(_PIECE_DEFAULTS["bass_gate"]),            False),
     ("chord_gate",           "Chord Gate (0–1):",      str(_PIECE_DEFAULTS["chord_gate"]),           False),
     ("chord_octave_shift",   "Chord Octave Shift:",    str(_PIECE_DEFAULTS["chord_octave_shift"]),   True),
-    # Phrasing and dynamics (ToDo 4.1-4.6)
+    # Phrasing and dynamics
     ("phrase_bars",          "Phrase Bars (0=auto):",  str(_PIECE_DEFAULTS["phrase_bars"]),          True),
     ("metric_accent",        "Metric Accent:",         str(_PIECE_DEFAULTS["metric_accent"]),        True),
     ("intensity",            "Intensity (0–2):",       str(_PIECE_DEFAULTS["intensity"]),            False),
@@ -159,7 +162,7 @@ PROJECT_FORMAT = "musicanvil-project"
 PROJECT_VERSION = 3
 
 # Scalar (non-signature, non-roles) fields shared by PieceSpec and SectionSpec.
-# Version 2 added the phrasing/dynamics fields (ToDo 4.2-4.4). Older project files
+# Version 2 added the phrasing/dynamics fields. Older project files
 # simply lack those keys and fall back to the piece defaults when loaded.
 _MUSICAL_FIELDS = (
     "phrase_bars", "metric_accent", "intensity", "final_lengthening", "lead_syncopation",
@@ -241,6 +244,29 @@ def _structure_entry_from_dict(data):
     )
 
 
+def write_json_atomically(path, data):
+    """Write ``data`` as JSON to ``path`` so a failure leaves the old file untouched.
+
+    Opening the target with ``"w"`` empties it before ``json.dump`` runs, so a
+    serialisation error or a full disk used to leave an empty project (F_0020). The
+    document goes to a temporary file in the same directory and replaces the target only
+    once it is complete.
+    """
+    folder = os.path.dirname(os.path.abspath(path))
+    handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=folder,
+                                         suffix=".tmp", delete=False)
+    try:
+        with handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(handle.name, path)
+    except BaseException:
+        if os.path.exists(handle.name):
+            os.remove(handle.name)
+        raise
+
+
 def piece_to_project_dict(piece, filename=""):
     """Serialise a PieceSpec (+ GUI filename) to a JSON-ready project dict."""
     piece_data = {field: getattr(piece, field) for field in _PIECE_SCALAR_FIELDS}
@@ -263,6 +289,13 @@ def project_dict_to_piece(data):
     """
     if not isinstance(data, dict) or data.get("format") != PROJECT_FORMAT:
         raise ValueError("This file is not a MusicAnvil project.")
+    version = data.get("version", 1)
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise ValueError(f"The project version must be a whole number, not {version!r}.")
+    if version > PROJECT_VERSION:
+        # Refuse rather than silently drop what a newer MusicAnvil wrote (F_0021).
+        raise ValueError(f"This project was saved by a newer MusicAnvil (format version "
+                         f"{version}); this one reads versions up to {PROJECT_VERSION}.")
     piece_data = data.get("piece", {})
     piece = MusicAnvil.PieceSpec()
     for field in _PIECE_SCALAR_FIELDS:
@@ -563,8 +596,7 @@ class MusicGeneratorApp:
         try:
             piece = self._current_piece_spec(require_lead=False)
             data = piece_to_project_dict(piece, filename=self.filename_var.get().strip())
-            with open(path, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2, ensure_ascii=False)
+            write_json_atomically(path, data)
             self._set_project_path(path)
         except Exception as exc:  # invalid tempo/signature, disk errors, …
             messagebox.showerror("Save Failed", str(exc))
@@ -602,6 +634,11 @@ class MusicGeneratorApp:
                 self.structure_listbox.insert(tk.END, _entry_label(entry))
 
             self._refresh_section_choices()
+            # Nothing of the previous project may survive in the editors (F_0021).
+            self.modifier_stack = []
+            self._refresh_stack_label()
+            self.transform_var.set(NONE_CHOICE)
+            self._clear_section_editor()
         finally:
             self._autosave_enabled = True
 
@@ -659,7 +696,7 @@ class MusicGeneratorApp:
         tk.Label(defaults, text="Scale:", anchor="w").grid(row=2, column=0, sticky="ew", padx=5, pady=3)
         self.scale_var = tk.StringVar(value=_PIECE_DEFAULTS["scale"])
         ttk.Combobox(defaults, textvariable=self.scale_var, values=list(ma_utils.scale_definitions.keys()),
-                     state="readonly", width=14).grid(row=2, column=1, sticky="w", padx=5, pady=3)
+                     state="readonly", width=SCALE_WIDTH).grid(row=2, column=1, sticky="w", padx=5, pady=3)
 
         tk.Label(defaults, text="Tonic Note:", anchor="w").grid(row=3, column=0, sticky="ew", padx=5, pady=3)
         tonic_frame = tk.Frame(defaults)
@@ -674,7 +711,7 @@ class MusicGeneratorApp:
         tk.Label(defaults, text="Beat Mode:", anchor="w").grid(row=4, column=0, sticky="ew", padx=5, pady=3)
         self.beat_mode_var = tk.StringVar(value=BEAT_MODE_OPTIONS[0])
         ttk.Combobox(defaults, textvariable=self.beat_mode_var, values=BEAT_MODE_OPTIONS,
-                     state="readonly", width=18).grid(row=4, column=1, sticky="w", padx=5, pady=3)
+                     state="readonly", width=BEAT_MODE_WIDTH).grid(row=4, column=1, sticky="w", padx=5, pady=3)
 
         tk.Label(defaults, text="FileName:", anchor="w").grid(row=5, column=0, sticky="ew", padx=5, pady=3)
         self.filename_var = tk.StringVar(value=_GUI["default_filename"])
@@ -745,14 +782,22 @@ class MusicGeneratorApp:
                    width=6).grid(row=0, column=1, sticky="w", padx=5, pady=3)
 
         self.sec_override: dict[str, tuple[tk.BooleanVar, tk.StringVar]] = {}
+        # Every row comes from this counter: hand-numbered rows had drifted, and the roles
+        # and duration rows were drawn on top of three override rows (F_0009).
+        self.section_editor_rows: dict[str, int] = {}
 
-        def override_row(row, key, label, widget_values, width):
+        def next_row(name):
+            self.section_editor_rows[name] = len(self.section_editor_rows) + 1  # 0 = Bars
+            return self.section_editor_rows[name]
+
+        def override_row(key, label, widget_values, width):
             """One 'override this' checkbox plus its value widget.
 
             ``widget_values`` is None for a free entry, a list for a dropdown, or
             BOOL_CHOICES for a piece-level switch — so every parameter of the Main tab
             can be overridden here in the same way.
             """
+            row = next_row(key)
             check_var = tk.BooleanVar(value=False)
             box = tk.Checkbutton(editor, text=label, variable=check_var)
             box.grid(row=row, column=0, sticky="w", padx=5, pady=2)
@@ -767,55 +812,33 @@ class MusicGeneratorApp:
             self._with_help(widget, key, box)
 
         # Musical overrides
-        override_row(1,  "tempo",       "Override Tempo (BPM)",   None,                               8)
-        override_row(2,  "signature",   "Override Signature",     SIGNATURE_OPTIONS,                  6)
-        override_row(3,  "rhythm",      "Override Rhythm",        list(ma_utils.drum_lines.keys()),
-                     RHYTHM_WIDTH)
-        override_row(4,  "scale",       "Override Scale",         list(ma_utils.scale_definitions.keys()),
-                     SCALE_WIDTH)
-        override_row(5,  "tonic",       "Override Tonic Note",    ma_utils.notes_in_octave,           6)
-        override_row(6,  "tonic_octave","Override Tonic Octave",  OCTAVE_OPTIONS,                     4)
-        override_row(7,  "beat_mode",   "Override Beat Mode",     BEAT_MODE_OPTIONS,                 18)
+        for key, label, values, width in (
+                ("tempo",        "Override Tempo (BPM)",  None,                                   8),
+                ("signature",    "Override Signature",    SIGNATURE_OPTIONS,                      6),
+                ("rhythm",       "Override Rhythm",       list(ma_utils.drum_lines),   RHYTHM_WIDTH),
+                ("scale",        "Override Scale",        list(ma_utils.scale_definitions), SCALE_WIDTH),
+                ("tonic",        "Override Tonic Note",   ma_utils.notes_in_octave,               6),
+                ("tonic_octave", "Override Tonic Octave", OCTAVE_OPTIONS,                         4),
+                ("beat_mode",    "Override Beat Mode",    BEAT_MODE_OPTIONS, BEAT_MODE_WIDTH)):
+            override_row(key, label, values, width)
 
-        # Articulation overrides
-        override_row(8,  "lead_rest_prob",       "Override Rest Prob",     None,  8)
-        override_row(9,  "lead_sustain",         "Override Lead Sustain",  None,  8)
-        override_row(10, "lead_velocity_jitter", "Override Vel. Jitter",   None,  6)
-        override_row(11, "lead_step_bias",       "Override Step Bias",     None,  8)
-        override_row(12, "bass_gate",            "Override Bass Gate",          None,  8)
-        override_row(13, "chord_gate",           "Override Chord Gate",         None,  8)
-        override_row(14, "chord_octave_shift",   "Override Chord Oct. Shift",   None,  4)
+        # Articulation, phrasing and dynamics: generated from the Main tab's own table, so a
+        # parameter added there gets its section override with no new widget code.
+        for key, label, _default, is_int in ARTIC_PARAMS:
+            override_row(key, f"Override {label.rstrip(':')}", None, 6 if is_int else 8)
 
-        # Phrasing / dynamics overrides (ToDo 4.1-4.6)
-        override_row(15, "phrase_bars",       "Override Phrase Bars",     None,  4)
-        override_row(16, "metric_accent",     "Override Metric Accent",   None,  4)
-        override_row(17, "intensity",         "Override Intensity",       None,  6)
-        override_row(18, "final_lengthening", "Override Final Length.",   None,  6)
-        override_row(19, "lead_syncopation",  "Override Syncopation",     None,  6)
-        override_row(20, "cadence_beats",     "Override Cadence Beats",   None,  4)
-
-        # Switches: the same three the Main tab offers, so every piece parameter can be
-        # overridden per section (ToDo 6.1).
-        for offset, (key, label, _default) in enumerate(TOGGLE_PARAMS):
-            override_row(21 + offset, key, f"Override {label}", BOOL_CHOICES, 6)
+        # Switches: the same three the Main tab offers.
+        for key, label, _default in TOGGLE_PARAMS:
+            override_row(key, f"Override {label}", BOOL_CHOICES, 6)
 
         # Drums enabled override (listbox — separate from override_row)
         self._sec_drums_override_var = tk.BooleanVar(value=False)
-        self.technique_label = tk.Label(editor, text="Techniques: —", anchor="w",
-                                        justify="left", wraplength=430, fg="#333333")
-        self.technique_label.grid(row=20 + len(TOGGLE_PARAMS), column=0, columnspan=2,
-                                  sticky="w", padx=5, pady=(6, 2))
-        Tooltip(self.technique_label,
-                "What the engine will actually do to this section, given the instruments "
-                "and switches above. Distortion, power chords and palm mutes follow from "
-                "the instrument you pick, not from a separate setting.",
-                on_show=self._describe)
-
-        drums_row = 22 + len(TOGGLE_PARAMS)
+        drums_row = next_row("drums")
         tk.Checkbutton(editor, text="Override Drums Enabled",
                        variable=self._sec_drums_override_var).grid(
             row=drums_row, column=0, sticky="w", padx=5, pady=2)
-        dlf, self._sec_drums_lb = _scrolled_listbox(editor, height=4, width=15, selectmode=tk.MULTIPLE)
+        dlf, self._sec_drums_lb = _scrolled_listbox(editor, height=4, width=DRUM_WIDTH,
+                                                    selectmode=tk.MULTIPLE)
         dlf.grid(row=drums_row, column=1, padx=5, pady=2, sticky="w")
         for name in DRUM_INSTRUMENTS:
             self._sec_drums_lb.insert(tk.END, name)
@@ -825,13 +848,24 @@ class MusicGeneratorApp:
         self.sec_roles_override_var = tk.BooleanVar(value=False)
         tk.Checkbutton(editor, text="Override Roles",
                        variable=self.sec_roles_override_var).grid(
-            row=16, column=0, sticky="w", padx=5, pady=2)
+            row=next_row("roles_override"), column=0, sticky="w", padx=5, pady=2)
         roles_holder = tk.Frame(editor)
-        roles_holder.grid(row=17, column=0, columnspan=2, padx=5, pady=3)
+        roles_holder.grid(row=next_row("roles_editor"), column=0, columnspan=2, padx=5, pady=3)
         self.sec_roles = RoleEditor(roles_holder, on_change=self._auto_save_section)
 
+        # The techniques summary follows the roles, since it describes what they switch on.
+        self.technique_label = tk.Label(editor, text="Techniques: —", anchor="w",
+                                        justify="left", wraplength=430, fg="#333333")
+        self.technique_label.grid(row=next_row("techniques"), column=0, columnspan=2,
+                                  sticky="w", padx=5, pady=(6, 2))
+        Tooltip(self.technique_label,
+                "What the engine will actually do to this section, given the instruments "
+                "and switches above. Distortion, power chords and palm mutes follow from "
+                "the instrument you pick, not from a separate setting.",
+                on_show=self._describe)
+
         self.sec_duration_label = tk.Label(editor, text="Duration: --:--")
-        self.sec_duration_label.grid(row=18, column=0, columnspan=2, pady=5)
+        self.sec_duration_label.grid(row=next_row("duration"), column=0, columnspan=2, pady=5)
 
         # Wire auto-save to every field
         self.bars_var.trace_add("write", self._auto_save_section)
@@ -864,7 +898,7 @@ class MusicGeneratorApp:
         tk.Label(transform_frame, text="Transformer:").grid(row=0, column=0, sticky="w")
         self.transform_var = tk.StringVar(value=NONE_CHOICE)
         ttk.Combobox(transform_frame, textvariable=self.transform_var,
-                     values=TRANSFORMER_OPTIONS, state="readonly", width=11).grid(row=0, column=1, padx=(3, 8))
+                     values=TRANSFORMER_OPTIONS, state="readonly", width=TRANSFORMER_WIDTH).grid(row=0, column=1, padx=(3, 8))
         # Parameter controls are built from ma_utils.transformer_params(), so every
         # transformer brings its own widgets instead of the GUI hardcoding them.
         self.transform_param_frame = tk.Frame(transform_frame)
@@ -1054,17 +1088,28 @@ class MusicGeneratorApp:
         self._update_total()
 
     def _move_in_structure(self, delta):
-        selection = self.structure_listbox.curselection()
+        """Move every selected occurrence one step (delta -1 = up, +1 = down) as a block.
+
+        The list is multi-select, so moving only the first selected row (as before F_0012)
+        left the others highlighted at stale positions. Nothing moves when any selected row
+        is already at the edge it would cross, so the selection keeps its shape.
+        """
+        selection = sorted(self.structure_listbox.curselection())
         if not selection:
             return
-        index = selection[0]
-        target = index + delta
-        if not (0 <= target < len(self.structure)):
+        last = len(self.structure) - 1
+        if (delta < 0 and selection[0] == 0) or (delta > 0 and selection[-1] == last):
             return
-        self.structure[index], self.structure[target] = self.structure[target], self.structure[index]
-        self.structure_listbox.delete(index)
-        self.structure_listbox.insert(target, _entry_label(self.structure[target]))
-        self.structure_listbox.selection_set(target)
+        for index in (selection if delta < 0 else reversed(selection)):
+            target = index + delta
+            self.structure[index], self.structure[target] = (self.structure[target],
+                                                             self.structure[index])
+        self.structure_listbox.delete(0, tk.END)
+        for entry in self.structure:
+            self.structure_listbox.insert(tk.END, _entry_label(entry))
+        self.structure_listbox.selection_clear(0, tk.END)
+        for index in selection:
+            self.structure_listbox.selection_set(index + delta)
         self._update_total()
 
     def _update_total(self):
@@ -1123,12 +1168,28 @@ class MusicGeneratorApp:
         self._refresh_section_choices()
         self._update_total()
 
+    def _clear_section_editor(self):
+        """Untick every override and empty its value, as for a section with no overrides."""
+        for check_var, value_var in self.sec_override.values():
+            check_var.set(False)
+            value_var.set("")
+        self._sec_drums_override_var.set(False)
+        self.sec_roles_override_var.set(False)
+        self.sec_duration_label.config(text="Duration: --:--")
+
     def _load_section(self, _event=None):
         name = self._selected_library_name()
         if name is None:
             return
         self._autosave_enabled = False
-        spec = self.sections[name]
+        try:
+            self._show_section(self.sections[name])
+        finally:
+            # A section that fails to display must not switch autosave off for good.
+            self._autosave_enabled = True
+
+    def _show_section(self, spec):
+        """Push one section's values into the editor widgets (autosave is off meanwhile)."""
         self.bars_var.set(str(spec.bars))
 
         beat_mode_label = next(
@@ -1148,17 +1209,10 @@ class MusicGeneratorApp:
             check_var.set(value is not None)
             value_var.set(value if value is not None else "")
 
-        # Articulation overrides
-        artic_loaders = {
-            "lead_rest_prob":       spec.lead_rest_prob,
-            "lead_sustain":         spec.lead_sustain,
-            "lead_velocity_jitter": spec.lead_velocity_jitter,
-            "lead_step_bias":       spec.lead_step_bias,
-            "bass_gate":            spec.bass_gate,
-            "chord_gate":           spec.chord_gate,
-            "chord_octave_shift":   spec.chord_octave_shift,
-        }
-        for key, value in artic_loaders.items():
+        # Articulation, phrasing and dynamics overrides: driven by the same table
+        # _build_section_spec writes from, so no override can be saved but not loaded (F_0003).
+        for key, _label, _default, _is_int in ARTIC_PARAMS:
+            value = getattr(spec, key)
             check_var, value_var = self.sec_override[key]
             check_var.set(value is not None)
             value_var.set("" if value is None else str(value))
@@ -1187,7 +1241,6 @@ class MusicGeneratorApp:
         self.sec_roles.set_roles(spec.roles if spec.roles else {})
         self._update_section_duration(spec)
         self._update_technique_summary(spec)
-        self._autosave_enabled = True
 
     # -------------------------------------------------------- Auto-save logic
 
@@ -1199,57 +1252,80 @@ class MusicGeneratorApp:
             return
         try:
             spec = self._build_section_spec(name)
+        except (ValueError, KeyError):
+            # Save everything that is valid and name what is not: swallowing the error lost
+            # every other edit of the section (F_0019). Bars stay required.
+            errors = []
+            try:
+                spec = self._build_section_spec(name, errors=errors)
+            except (ValueError, KeyError) as exc:
+                self.sec_duration_label.config(text=f"Not saved: {exc}")
+                return
             self.sections[name] = spec
-            self._update_section_duration(spec)
             self._update_technique_summary(spec)
             self._refresh_section_choices()
             self._update_total()
-        except (ValueError, KeyError):
-            self.sec_duration_label.config(text="Duration: --:--")
+            self.sec_duration_label.config(
+                text=f"Saved without invalid override(s): {', '.join(errors)}")
+            return
+        self.sections[name] = spec
+        self._update_section_duration(spec)
+        self._update_technique_summary(spec)
+        self._refresh_section_choices()
+        self._update_total()
 
-    def _build_section_spec(self, name):
+    def _build_section_spec(self, name, errors=None):
+        """The section as the editor shows it.
+
+        With ``errors=None`` an invalid override raises ``ValueError``. With a list, the
+        invalid override is left out (inherited) and its key appended to the list.
+        """
         spec = MusicAnvil.SectionSpec(name=str(name), bars=int(self.bars_var.get()))
         if spec.bars <= 0:
             raise ValueError("Bars must be positive.")
 
-        # Musical overrides
-        check_var, value_var = self.sec_override["tempo"]
-        if check_var.get():
-            spec.tempo = int(value_var.get())
-            if spec.tempo <= 0:
-                raise ValueError("Tempo must be positive.")
-        check_var, value_var = self.sec_override["signature"]
-        if check_var.get():
-            spec.signature = MusicAnvil.parse_signature(value_var.get())
-        for key in ("rhythm", "scale", "tonic"):
+        def override(key, parse):
             check_var, value_var = self.sec_override[key]
-            if check_var.get():
-                value = value_var.get()
-                if not value:
-                    raise ValueError(f"Pick a value for overridden {key}.")
-                setattr(spec, key, value)
-        check_var, value_var = self.sec_override["tonic_octave"]
-        if check_var.get():
-            spec.tonic_octave = int(value_var.get())
-        check_var, value_var = self.sec_override["beat_mode"]
-        if check_var.get():
-            spec.beat_mode = ma_utils.BEAT_MODES[value_var.get()]
+            if not check_var.get():
+                return
+            try:
+                setattr(spec, key, parse(value_var.get()))
+            except (ValueError, KeyError) as exc:
+                if errors is None:
+                    raise ValueError(f"Overridden {key}: {exc}") from exc
+                errors.append(key)
 
-        # Articulation overrides
+        def positive_int(raw):
+            value = int(raw)
+            if value <= 0:
+                raise ValueError("must be positive")
+            return value
+
+        def chosen(raw):
+            if not raw:
+                raise ValueError("pick a value")
+            return raw
+
+        def switch(raw):
+            if raw not in BOOL_CHOICES:
+                raise ValueError(f"pick {' or '.join(BOOL_CHOICES)}")
+            return raw == BOOL_CHOICES[0]
+
+        # Musical overrides
+        override("tempo", positive_int)
+        override("signature", MusicAnvil.parse_signature)
+        for key in ("rhythm", "scale", "tonic"):
+            override(key, chosen)
+        override("tonic_octave", int)
+        override("beat_mode", lambda raw: ma_utils.BEAT_MODES[raw])
+
+        # Articulation, phrasing and dynamics overrides
         for key, _label, _default, is_int in ARTIC_PARAMS:
-            check_var, value_var = self.sec_override[key]
-            if check_var.get():
-                raw = value_var.get()
-                setattr(spec, key, int(raw) if is_int else float(raw))
+            override(key, int if is_int else float)
 
         # Switch overrides ("yes"/"no" -> True/False)
         for key, _label, _default in TOGGLE_PARAMS:
-            check_var, value_var = self.sec_override[key]
-            if check_var.get():
-                raw = value_var.get()
-                if raw not in BOOL_CHOICES:
-                    raise ValueError(f"Pick {' or '.join(BOOL_CHOICES)} for overridden {key}.")
-                setattr(spec, key, raw == BOOL_CHOICES[0])
+            override(key, switch)
 
         # Drums enabled override
         if self._sec_drums_override_var.get():
@@ -1311,13 +1387,9 @@ class MusicGeneratorApp:
             tonic_octave=int(self.tonic_octave_var.get()),
             beat_mode=ma_utils.BEAT_MODES[self.beat_mode_var.get()],
             drums_enabled=self.piece_drum_editor.get_drums_enabled(),
-            lead_rest_prob=artic["lead_rest_prob"],
-            lead_sustain=artic["lead_sustain"],
-            lead_velocity_jitter=artic["lead_velocity_jitter"],
-            lead_step_bias=artic["lead_step_bias"],
-            bass_gate=artic["bass_gate"],
-            chord_gate=artic["chord_gate"],
-            chord_octave_shift=artic["chord_octave_shift"],
+            # Every ARTIC_PARAMS / TOGGLE_PARAMS key is a PieceSpec field: pass them all, so a
+            # parameter added to the tables cannot be parsed and then dropped (F_0002).
+            **artic,
             roles=self.piece_roles.get_roles(),
             sections=dict(self.sections),
             structure=list(self.structure),
@@ -1350,7 +1422,12 @@ class MusicGeneratorApp:
             messagebox.showerror("Error", str(exc))
 
 
-if __name__ == "__main__":
+def main():
+    """Start the GUI — the ``musicanvil-gui`` command of an installed package (F_0027)."""
     root = tk.Tk()
-    app = MusicGeneratorApp(root)
+    MusicGeneratorApp(root)
     root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -163,6 +163,64 @@ class TestContinuousIntegrationWorkflow(unittest.TestCase):
     def test_a_workflow_uses_python_313(self):
         self.assertTrue(any("3.13" in text for text in self.contents.values()))
 
+    def test_every_workflow_restricts_its_token(self):
+        """D_0022 — the default GITHUB_TOKEN may write; a test job only needs to read."""
+        for name, text in self.contents.items():
+            with self.subTest(workflow=name):
+                self.assertRegex(text, r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$")
+
+    def test_every_action_is_pinned_to_a_commit(self):
+        """D_0022 — a tag can be moved to other code; a full commit SHA cannot."""
+        import re
+        for name, text in self.contents.items():
+            for ref in re.findall(r"uses:\s*(\S+)", text):
+                with self.subTest(workflow=name, uses=ref):
+                    self.assertRegex(ref, r"@[0-9a-f]{40}$")
+
+
+class TestPyInstallerSpec(unittest.TestCase):
+    """D_0006 — the standalone build must carry MusicAnvil.json where load_config looks.
+
+    ma_utils reads the config from its own directory at import time; in the frozen app the
+    GUI imports it as ``musicanvil.ma_utils``, so the file must be bundled under
+    ``musicanvil/``. The first build shipped without it (``datas=[]``).
+    """
+
+    SPEC = os.path.join(REPO_ROOT, "MusicAnvil.spec")
+
+    @classmethod
+    def setUpClass(cls):
+        calls = {}
+
+        def recorder(kind):
+            def record(*args, **kwargs):
+                calls[kind] = (args, kwargs)
+                return type("Stub", (), {"pure": [], "scripts": [], "binaries": [],
+                                         "datas": [], "zipped_data": []})()
+            return record
+
+        namespace = {"SPECPATH": REPO_ROOT, "__file__": cls.SPEC,
+                     "Analysis": recorder("Analysis"), "PYZ": recorder("PYZ"),
+                     "EXE": recorder("EXE")}
+        with open(cls.SPEC, "r", encoding="utf-8") as handle:
+            exec(compile(handle.read(), cls.SPEC, "exec"), namespace)
+        cls.analysis = calls["Analysis"][1]
+
+    def test_the_config_is_bundled_next_to_ma_utils(self):
+        datas = self.analysis.get("datas") or []
+        bundled = {(os.path.basename(src), dest) for src, dest in datas}
+        self.assertIn(("MusicAnvil.json", "musicanvil"), bundled)
+
+    def test_every_bundled_source_exists(self):
+        for src, _dest in self.analysis.get("datas") or []:
+            with self.subTest(src=src):
+                self.assertTrue(os.path.isfile(src))
+
+    def test_pyinstaller_is_pinned_for_reproducible_builds(self):
+        with open(os.path.join(REPO_ROOT, "requirements-dev.txt"), "r", encoding="utf-8") as handle:
+            pins = [line.strip().lower() for line in handle if "==" in line]
+        self.assertTrue(any(pin.startswith("pyinstaller==") for pin in pins))
+
 
 if __name__ == "__main__":
     unittest.main()

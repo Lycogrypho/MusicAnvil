@@ -30,7 +30,7 @@ Install from the project root (exact versions pinned in `requirements-lock.txt`)
 ```
 pip install -r requirements.txt           # minimum — only pretty_midi pinned
 pip install -r requirements-lock.txt      # reproducible — all runtime deps pinned
-pip install -r requirements-dev.txt       # test/audit tooling (pytest, pip-audit)
+pip install -r requirements-dev.txt       # test/audit/build tooling (pytest, pip-audit, PyInstaller)
 ```
 
 Or install the package itself — `pyproject.toml` declares the same runtime pin, the
@@ -39,13 +39,17 @@ could not load any preset):
 
 ```
 pip install .            # runtime only
-pip install .[dev]       # plus pytest and pip-audit
+pip install .[dev]       # plus pytest, pip-audit and PyInstaller
 ```
 
-Every push and pull request runs the test suite and a `pip-audit` vulnerability scan
-against an environment built from the pinned requirement files
-(`.github/workflows/ci.yml`); the same job also runs weekly so newly disclosed CVEs
-surface without a commit.
+The GUI also needs `tkinter`, which ships with the python.org installers on Windows and
+macOS; on Linux install it from the distribution (`python3-tk` on Debian/Ubuntu).
+
+Every push and pull request to `master` runs the test suite and a `pip-audit`
+vulnerability scan against an environment built from the pinned requirement files
+(`.github/workflows/ci.yml`). The same job also runs weekly, so newly disclosed CVEs
+surface without a commit, and can be started by hand from the Actions tab. The workflow's
+token is read-only and its actions are pinned to commit SHAs.
 
 ## Architecture
 
@@ -86,12 +90,13 @@ from musicanvil import MusicAnvil, ma_utils               # module import
 
 All preset data and defaults live in a single external file, `musicanvil/MusicAnvil.json`, so they can be tweaked without touching code. It holds:
 
-- **Musical data** — `notes_in_octave`, `scale_definitions`, `chord_definitions`, `drum_pitches`, `drum_lines`, `drum_pattern_beats`, `drum_fill`, `beat_modes`
+- **Musical data** — `notes_in_octave`, `scale_definitions`, `chord_definitions`, `chord_palette_extensions` (per-scale non-diatonic chords the accompaniment may still use, such as the dominant seventh on V in natural minor), `drum_pitches`, `drum_lines`, `drum_pattern_beats`, `drum_fill`, `beat_modes`
 - **Phrasing and dynamics** — `rhythm_cell` (the note-length vocabulary a motif is drawn from) and `metric_accents` (how much emphasis each position in the bar carries)
 - **Expression** — `expression` (ambience sends per role, swell/decay ranges, vibrato and bend settings, palm-mute gate, the optional fret-noise and portamento switches), `power_chord_programs` (the distorted programs voiced with fifths) and `keyswitches` (per-instrument articulation map for sampled libraries, empty by default)
 - **Instrument mapping** — `instrument_programs` (name → General MIDI program) and `velocities` (lead / bass / chord / support)
 - **`piece_defaults`** — the default values for every `PieceSpec` / `SectionSpec` field (tempo, signature, scale, tonic, the articulation, phrasing and dynamics parameters, section bars, …)
 - **`gui`** — dropdown option lists, default section names, default role assignments, and the default output filename
+- **`parameter_help`** — the plain-language explanation the GUI shows for each parameter
 
 `ma_utils` reads and caches the file at import time; the module-level dicts in `ma_utils` and the constants and dataclass defaults in `MusicAnvil` are all populated from it. To add a scale, a drum genre, or change a default, edit the JSON — no code change is needed.
 
@@ -107,11 +112,28 @@ tempo  = ma_utils.get_param("piece_defaults", "tempo")   # nested lookup → 120
 
 ## GUI
 
-Launch the graphical interface:
+Launch the graphical interface from the project root, with the project's virtual
+environment:
 
 ```
-python musicanvil/MusicAnvil_GUI.py
+.venv\Scripts\python musicanvil\MusicAnvil_GUI.py
 ```
+
+After `pip install .` the same window opens with the `musicanvil-gui` command.
+
+### Standalone executable
+
+`MusicAnvil.spec` builds a single-file Windows executable with the configuration bundled
+inside it. Build it from the project's virtual environment, with the pinned PyInstaller
+from `requirements-dev.txt`:
+
+```
+.venv\Scripts\python -m PyInstaller MusicAnvil.spec
+```
+
+The result is `dist\MusicAnvil.exe`. Create the virtual environment from a python.org
+interpreter: PyInstaller does not collect the Tcl/Tk libraries of an Anaconda-based one,
+and the resulting executable stops at `import tkinter` before any window opens.
 
 The GUI is organised into three tabs, with a **File** menu for saving and loading projects.
 Every parameter explains itself: hover over a field for a balloon, and the same text appears
@@ -158,6 +180,12 @@ Fine-tune how notes are shaped in the generated output. Every parameter here —
 | Lead Step Bias | 0.70 | Probability of stepping ±2 scale degrees from the previous pitch rather than jumping randomly |
 | Bass Gate | 0.90 | Bass note duration as a fraction of one beat |
 | Chord Gate | 0.85 | Chord note duration as a fraction of one beat |
+| Chord Octave Shift | -2 | Octaves the accompaniment's chords sit below the melody's scale |
+
+Below them are the phrasing and dynamics fields — Phrase Bars, Metric Accent, Intensity,
+Final Lengthening, Lead Syncopation and Cadence Beats — and three switches: open/closed
+phrase endings, drum fills at phrase ends, and expression. Each is described under
+[Phrasing, dynamics and cadences](#phrasing-dynamics-and-cadences).
 
 **Default Roles**
 
@@ -176,11 +204,16 @@ Clicking a section in the library loads it into the editor immediately. Every ch
 Each section can override any piece default independently:
 
 - Tempo, Signature, Rhythm, Scale, Tonic Note, Tonic Octave, Beat Mode
-- All six Articulation parameters (Rest Prob, Sustain, Vel. Jitter, Step Bias, Bass Gate, Chord Gate)
+- All thirteen entries of the Main tab: the seven articulation parameters and the six
+  phrasing and dynamics fields
+- The three switches (open/closed endings, drum fills, expression), as yes/no dropdowns
 - Which drum voices are active (per-section drum filtering)
 - Lead, Accompaniment, and Bass role assignments
 
-Fields left unchecked inherit the piece default.
+Fields left unchecked inherit the piece default. The override rows are generated from the
+same tables as the Main tab, so the two always offer the same parameters. If a ticked
+override holds an invalid value, the section is still saved without it, and the status line
+names the field that was left out.
 
 The section editor also shows a live **Techniques** line: what the engine will actually do
 to this section given the instruments and switches chosen — power chords and palm mutes for
@@ -193,14 +226,18 @@ from a separate setting, and this is where that becomes visible.
 Builds the ordered list of section occurrences that makes up the full piece.
 
 - Pick a section from the dropdown and click **Add** to append it to the structure.
-- Optionally attach a **transformer** to the occurrence before adding:
-  - `tone_shift` — shifts all melodic pitches by ±n semitones (set the Shift n spinner).
-  - `invert` — reflects pitches around the first note, producing a mirror-image melody.
-- **Remove**, **Move Up**, **Move Down** to reorganise.
+- Optionally attach **modifiers** (see [Structure modifiers](#structure-modifiers)) to an
+  occurrence. Pick one in the Transformer dropdown; its parameter fields appear beside it.
+  **Stack modifier** adds it to the modifier stack, and several can be stacked, for
+  example `tension` and then a transposition. **Add** puts the whole stack on the new
+  occurrence (or just the selected modifier, if the stack is empty). **Apply stack to
+  selected** adds it to occurrences already in the list. **Clear stack** empties it.
+- The list is multi-select (Ctrl/Shift-click): **Remove**, **Duplicate**, **Move Up** and
+  **Move Down** act on the whole selection, and a moved selection travels as a block.
 - The **Total duration** label updates live as the structure changes.
 - **Generate** renders the piece; a save-file dialog lets you choose where the `.mid` file is written. Closing the dialog cancels without writing.
 
-The same library section played multiple times is rendered once and reused identically at every occurrence (consistent repetition). The same section with different transformers applied produces distinct music each time.
+The same library section played multiple times is rendered once and reused identically at every occurrence (consistent repetition). The same section with different modifiers applied produces distinct music each time.
 
 ---
 
@@ -244,7 +281,7 @@ midi_data = MusicAnvil.render_piece(piece)
 midi_data.write("song.mid")
 ```
 
-When a section's resolved tempo differs from the piece default, `render_piece` inserts a MIDI tempo-change event at the section boundary so that sequencers and notation editors display correct bar and beat positions across the whole file. Time signatures are written the same way: one event at time 0 and one at every later boundary where the resolved signature changes, so a piece in 3/4 (or with a 6/8 bridge) opens against the right bar grid instead of a default 4/4 one.
+The file opens at the first section's tempo, and wherever a section's resolved tempo differs from the preceding section's, `render_piece` inserts a MIDI tempo-change event at the section boundary so that sequencers and notation editors display correct bar and beat positions across the whole file. Time signatures are written the same way: one event at time 0 and one at every later boundary where the resolved signature changes, so a piece in 3/4 (or with a 6/8 bridge) opens against the right bar grid instead of a default 4/4 one.
 
 Two caveats on those meta events:
 
@@ -268,32 +305,42 @@ MusicAnvil.SectionSpec(
 )
 ```
 
-### Structure transformers
+### Structure modifiers
 
-Use `StructureEntry` to attach a transformer to a section occurrence:
+A `StructureEntry` is one occurrence of a section in the structure. Its `modifiers` list
+holds `(name, kwargs)` pairs, applied in order. Phrase modifiers run first, while the
+section is still in musical time. Note modifiers then run on the resulting notes.
 
 ```python
 from musicanvil import MusicAnvil
 
 structure = [
-    MusicAnvil.StructureEntry(section="verse"),                          # plain
+    MusicAnvil.StructureEntry(section="verse"),                               # plain
     MusicAnvil.StructureEntry(section="verse",
-                              transformer="tone_shift",
-                              transformer_kwargs={"n": 5}),              # up a fourth
-    MusicAnvil.StructureEntry(section="chorus", transformer="invert"),   # mirror melody
+                              modifiers=[("tone_shift", {"n": 5})]),          # up a fourth
+    MusicAnvil.StructureEntry(section="chorus",
+                              modifiers=[("tension", {}),
+                                         ("tone_shift", {"n": 2})]),          # both at once
+    MusicAnvil.StructureEntry(section="verse").with_modifier("invert"),     # same, fluently
 ]
 ```
 
-Plain strings are also accepted wherever a `StructureEntry` is expected, so `structure=["intro", "verse"]` continues to work.
+`entry.all_modifiers()` returns the full list. The older single-modifier shorthand,
+`StructureEntry(section="chorus", transformer="invert", transformer_kwargs={})`, still
+works and is listed first. Plain strings are also accepted wherever a `StructureEntry` is
+expected, so `structure=["intro", "verse"]` continues to work.
 
-Available transformers (also accessible via `ma_utils.BEAT_TRANSFORMERS`):
+Available modifiers (the registry is `ma_utils.BEAT_TRANSFORMERS`):
 
-| Name | Effect |
-|---|---|
-| `tone_shift` | Shifts every melodic pitch by `n` semitones. `n` may be negative. Clamped to 0–127. |
-| `invert` | Reflects all pitches around the first note (mirror inversion). |
+| Name | Kind | Effect |
+|---|---|---|
+| `tone_shift` | note | Shifts every melodic pitch by `n` semitones. `n` may be negative. Clamped to 0–127. |
+| `invert` | note | Reflects all pitches around the first note (mirror inversion). |
+| `tension` | phrase | Leaves the ending open over the triad of the fifth, with a swell (see [Phrase transformers](#phrase-transformers-tension-and-release)). |
+| `release` | phrase | Closes the ending on the tonic triad, with a taper. |
 
-Drum tracks are never modified by a transformer.
+Note modifiers never touch the drum track. Phrase modifiers may, because they shape
+the whole section at once.
 
 ### Tonic octave
 
@@ -303,6 +350,10 @@ Drum tracks are never modified by a transformer.
 piece.tonic_octave = 3   # darker, lower register
 piece.tonic_octave = 5   # brighter, higher register
 ```
+
+MIDI pitches stop at 127 (G9). In a high register the engine drops the scale notes above
+that and folds chord tones down an octave until they fit. A register with no playable note
+left raises `ValueError`.
 
 ### Beat modes
 
@@ -412,6 +463,7 @@ Every articulation parameter can be set on `PieceSpec` (piece-wide) and overridd
 | `lead_step_bias` | float 0–1 | 0.70 | Probability of stepwise motion (±2 scale degrees) |
 | `bass_gate` | float 0–1 | 0.90 | Bass note duration as fraction of one beat |
 | `chord_gate` | float 0–1 | 0.85 | Chord note duration as fraction of one beat |
+| `chord_octave_shift` | int | -2 | Octaves the chords sit below the scale's starting octave |
 
 ### Per-section drum filtering
 
@@ -451,7 +503,7 @@ notes = ma_utils.generate_scale("major", "C", num_octaves=4)        # four octav
 
 `start_octave` sets the lowest root note (default 4 → C4). `num_octaves` controls how many octaves are spanned (default 3); raises `ValueError` for values below 1.
 
-Available scales: `major`, `natural_minor`, `harmonic_minor`, `melodic_minor`, `blues`, `pentatonic_major`, `pentatonic_minor`, `dorian`, `phrygian`, `lydian`, `mixolydian`, `aeolian`, `locrian`, `chromatic`.
+Available scales: `major`, `natural_minor`, `harmonic_minor`, `melodic_minor`, `blues`, `pentatonic_major`, `pentatonic_minor`, `dorian`, `phrygian`, `lydian`, `mixolydian`, `locrian`, `chromatic` (`natural_minor` is the Aeolian mode).
 
 ### Chords
 
@@ -674,9 +726,9 @@ or render a clean guitar patch and apply a distortion plugin afterwards.
 | Open Hi-Hat | 46 |
 | Crash Cymbal | 49 |
 | Ride Cymbal | 51 |
-| Tom 1 (High) | 50 |
-| Tom 2 (Mid) | 47 |
-| Tom 3 (Low) | 48 |
+| Tom 1 | 50 |
+| Tom 2 | 47 |
+| Tom 3 | 48 |
 | Tambourine | 57 |
 
 ### Note Numbering
@@ -693,13 +745,13 @@ Notes use sharps only (`C#`, not `Db`). Percussion always uses MIDI channel 10.
 
 ## Tests
 
-Run the test suite (606 tests):
+Run the test suite (648 tests):
 
 ```
 .venv\Scripts\python -m pytest tests/ -v
 ```
 
-Tests cover the composition engine (`test_composer.py`), the musical-time layer (`test_musical_time.py`), the utility library (`test_ma_utils.py`), GUI imports, structure operations and project files (`test_gui.py`), the pinned environment (`test_dependencies.py`), and the repository layout and packaging metadata (`test_packaging.py`). The same suite plus `pip-audit` runs in CI on every push and pull request.
+Tests cover the composition engine (`test_composer.py`), the musical-time layer (`test_musical_time.py`), the utility library (`test_ma_utils.py`), GUI imports, structure operations and project files (`test_gui.py`), the pinned environment (`test_dependencies.py`), and the repository layout and packaging metadata (`test_packaging.py`). The same suite plus `pip-audit` runs in CI on every push and pull request to `master`, and weekly.
 
 ---
 
@@ -709,6 +761,6 @@ MusicAnvil generates music randomly based on configuration parameters provided b
 
 ## License
 
-MusicAnvil is released under the **GNU General Public License v3.0 (GPL-3.0)**.
+MusicAnvil is released under the **GNU General Public License, version 3 or (at your option) any later version (GPL-3.0-or-later)**; the full text is in [`LICENSE`](LICENSE). In short: you may use, study, modify and redistribute it, provided that what you distribute — modified or not — stays under the same licence with its source available.
 
 The sole runtime dependency, [`pretty_midi`](https://github.com/craffel/pretty-midi), is distributed under the **MIT License**, which is fully compatible with GPL-3.0. MIT is a permissive license that imposes no restrictions that conflict with the GPL, so MusicAnvil can be distributed as a GPL-3.0 work without issue.

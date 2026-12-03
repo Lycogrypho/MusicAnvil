@@ -1,11 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
-
+# Build from the project venv, never from a base/Anaconda interpreter (that bundled ~630 MB
+# of MKL into a 247 MB exe):  .venv\Scripts\python -m PyInstaller MusicAnvil.spec --noconfirm
+import os
 
 a = Analysis(
-    ['musicanvil\\MusicAnvil_GUI.py'],
-    pathex=[],
+    [os.path.join(SPECPATH, 'musicanvil', 'MusicAnvil_GUI.py')],
+    # The repository root on the path, so the GUI's `from musicanvil import ...` resolves
+    # to the package and ma_utils runs as musicanvil.ma_utils.
+    pathex=[SPECPATH],
     binaries=[],
-    datas=[],
+    # ma_utils.load_config() reads MusicAnvil.json from its own directory at import time,
+    # so it must sit under musicanvil/ inside the bundle (D_0006).
+    datas=[(os.path.join(SPECPATH, 'musicanvil', 'MusicAnvil.json'), 'musicanvil')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

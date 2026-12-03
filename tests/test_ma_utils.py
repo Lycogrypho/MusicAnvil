@@ -1469,5 +1469,22 @@ class TestMetricWeight(unittest.TestCase):
         self.assertEqual(ma_utils.metric_weight(0.5, 4, table), 0.1)
 
 
+class TestUtilityIdioms(unittest.TestCase):
+    """F_0026 — a seedable random beat and chained config errors."""
+
+    def test_generate_random_beat_is_reproducible_with_an_rng(self):
+        def beat(seed):
+            notes = ma_utils.generate_random_beat([60, 62, 64], 120, beat_duration=4,
+                                                  rng=random.Random(seed))
+            return [(n.pitch, n.start, n.end) for n in notes]
+        self.assertEqual(beat(7), beat(7))
+        self.assertNotEqual(beat(7), beat(8))
+
+    def test_a_missing_config_keeps_the_original_error_as_cause(self):
+        with self.assertRaises(FileNotFoundError) as ctx:
+            ma_utils.load_config("no/such/MusicAnvil.json")
+        self.assertIsInstance(ctx.exception.__cause__, FileNotFoundError)
+
+
 if __name__ == "__main__":
     unittest.main()
